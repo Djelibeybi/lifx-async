@@ -29,7 +29,7 @@ jobs:
         python-version: '3.14'
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
-        version: '0.13.12'
+        version: '0.13.13'
     - run: uv sync --frozen --all-packages
     - run: uv run --frozen pytest --tooling tests/test_ci/test_update_products.py --no-cov
     - run: uv run --frozen ruff check .github/update_products.py tests/test_ci/test_update_products.py
@@ -52,7 +52,7 @@ jobs:
         python-version: '3.14'
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
-        version: '0.13.12'
+        version: '0.13.13'
     - run: uv sync --frozen --all-packages
     - name: Check and regenerate from the upstream file revision
       env:
