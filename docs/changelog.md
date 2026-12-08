@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v8.1.4 (2026-12-08)
+
+### Bug Fixes
+
+- Update upstream product registry
+  ([`20477b1`](https://github.com/Djelibeybi/lifx-async/commit/20477b10ad6e6dd17a2d73ac74cf6b9ff7c527ca))
+
+
 ## v8.1.3 (2026-11-28)
 
 ### Bug Fixes
