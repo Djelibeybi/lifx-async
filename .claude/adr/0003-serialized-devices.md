@@ -1,0 +1,52 @@
+---
+status: proposed (#368)
+---
+
+# Serialize requests to devices with host firmware below 2
+
+LIFX Color 1000 and Color 1000 BR30 bulbs on host firmware 1.22 reboot when a
+request arrives while they are still answering the previous one, and our parallel
+setup burst (six requests within about 2 ms) triggers it every time. In Home
+Assistant that became a reboot loop. We therefore treat a device as a serialized
+device whenever its host firmware major version is below 2 or not yet known: it gets
+one request at a time, held from the first send until the request completes or
+times out, with 20 ms after each completion before the next send. The queue lives in
+one process-wide registry keyed by serial, with the address as a fallback key that
+resolves to the serial once a reply reveals it, so every connection to the bulb
+shares it. That includes the extra connections that `Device.connect()`, temporary
+connections and HA reloads open.
+
+The verdict is learned from any StateHostFirmware reply on any connection and kept
+until a newer reply replaces it. A caller that already knows the firmware (HA can
+store it per bulb, because 1.x bulbs cannot be upgraded to 2.x and 2.x cannot be
+downgraded) passes `serialized=` to the constructor or `connect()`, or sets the
+property. That hint only fills an unknown or replaces another hint. An observed reply
+always outranks it, with a warning when they disagree.
+
+## Considered Options
+
+- **A lock per `DeviceConnection`.** Rejected: the reporter measured it in HA and a
+  bulb still rebooted, because several connections reach the same bulb.
+- **A hand-maintained product list in `products/quirks.py`.** Rejected: the first
+  burst goes out before the product is known, so it would need the
+  serialize-until-known rule anyway. A firmware rule also covers untested 1.x
+  products.
+- **Serialize every device.** Rejected: it costs every healthy device about 0.2 s of
+  setup and slows software effects, all for a small share of bulbs.
+- **Keying by address only** (the reporter's workaround). Rejected: an address
+  change splits one bulb across two queues.
+
+## Consequences
+
+- Setup on a device of unknown firmware sends GetHostFirmware alone first. When the
+  reply shows major >= 2, every waiting request is released at once, so a healthy
+  device pays about one extra round trip.
+- Time spent waiting in the queue counts against the caller's timeout. A request
+  whose deadline passes while it waits raises `LifxTimeoutError` and is never sent.
+- Software effects on a serialized bulb run at roughly 1 / (round trip + 20 ms)
+  frames per second. Nothing bypasses the gate.
+- Discovery (GetService broadcasts, the `find_by_ip()` probe, mDNS) stays outside the
+  gate. The Animator and the `fast` multizone send need firmware of at least 2.77, so
+  they never reach a serialized device.
+- The registry is process-wide and must not bind to one event loop, for the same
+  reason `DeviceConnection` avoids `asyncio.Lock`.
