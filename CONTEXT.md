@@ -159,3 +159,10 @@ SoftAP address. It answers "did the device arrive?" once, and is distinct from
 the device watcher's liveness, which asks whether a known device is still
 answering.
 _Avoid_: liveness, health check (those belong to the device watcher).
+
+**Serialized device**:
+A device that receives one request at a time, with a short pause between requests,
+because overlapping requests crash it: one whose host firmware major version is
+1, or whose firmware is not yet known. Every connection to the device in the
+process shares the one queue, however the device was reached.
+_Avoid_: legacy device, slow device, rate-limited device.

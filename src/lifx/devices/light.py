@@ -1529,8 +1529,9 @@ class Light(Device[LightState]):
             # class schedules, so they cost no extra round-trip. GetColor
             # returns colour, power and label together, replacing the separate
             # label and power requests the base state fetch makes.
+            probed = await self._probe_host_firmware()
             pending: list[asyncio.Future[Any]] = []
-            requests = self._schedule_common_requests(pending)
+            requests = self._schedule_common_requests(pending, host_firmware=probed)
             color_task = self._schedule_request(self.get_color(), pending)
             ambient_light_task = self._schedule_request(
                 self._fetch_ambient_light_level(), pending

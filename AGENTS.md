@@ -220,6 +220,9 @@ gh workflow run docs.yml
        - `types.py`: Internal service-record model; record cache state belongs to one discovery
          call and is never reused
    - `connection.py`: Device connection with retry logic and lazy opening
+   - `device_gate.py`: Process-wide per-device request gate for serialized devices (host firmware
+     major version 1, or not yet known): one request at a time with `SERIALIZED_REQUEST_GAP`
+     after each, shared by every connection to the device (`.claude/adr/0003-serialized-devices.md`)
    - `message.py`: Message building and parsing with `MessageBuilder`
    - `mdns/`: Thin compatibility re-exports for the former mDNS import paths
    - Lazy connection opening (auto-opens on first request)
@@ -376,6 +379,7 @@ All exceptions inherit from `LifxError` (`src/lifx/exceptions.py`): `LifxDeviceN
 ### Concurrency Considerations
 
 - Concurrent requests on a single connection are supported: a background receiver task routes each response to its request via per-request queues keyed by (source, sequence, serial), so responses never mix
+- **Serialized devices** (`network/device_gate.py`, ADR 0003): a device whose host firmware major version is 1 reboots on overlapping requests, so `_transmit_and_listen()` holds a process-wide per-device gate from the first send until the request completes, with 20 ms after each. A device of unknown firmware is gated too, and `_initialize_state()` sends `GetHostFirmware` alone first (`_probe_host_firmware()`); a major-2-or-later reply releases every waiter at once. Queue time counts against the request timeout. Tests get a fresh registry per test (`_fresh_device_gates` in `tests/conftest.py`); a test that needs several requests in flight on one raw connection calls `allow_parallel_requests()`. The Animator refuses a known serialized light unless `enable_serialized=True`, and frame-streaming effects leave such lights out with a WARNING
 - Different devices have different connections, so operations on multiple devices execute in parallel via `asyncio.gather()` (see `DeviceGroup` in `src/lifx/api.py`) or `asyncio.create_task()` for fire-and-forget fan-out. Internal concurrency uses these rather than `asyncio.TaskGroup`, so a batch operation raises its first failure rather than an `ExceptionGroup`, and `tests/test_api/test_api_batch_errors.py` pins that behaviour
 - Request/response uses async generators: single-response requests break after first response, multi-response requests stream until timeout or early exit
 - Sequence numbers (0-255, uint8) are atomically allocated per request for response correlation

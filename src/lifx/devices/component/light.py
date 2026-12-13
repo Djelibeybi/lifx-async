@@ -77,6 +77,7 @@ class ComponentMatrixLight(MatrixLight):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> None:
         """Initialise shared state; see Device for connection parameters."""
         super().__init__(
@@ -89,6 +90,7 @@ class ComponentMatrixLight(MatrixLight):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         self._pending_tile: Pending[list[HSBK]] = Pending()
         self._pending_power: Pending[int] = Pending()

@@ -293,6 +293,16 @@ library has not heard from yet is not refused. EffectPulse sends waveforms rathe
 EffectColorloop writes each light once per step, so neither is refused, and nor are firmware
 effects started with `set_effect()`.
 
+### Lights on host firmware 1.x
+
+Lights on host firmware major version 1, such as the Color 1000 and Color 1000 BR30, reboot when a
+request reaches them while they are still answering the previous one. The library sends them one
+request at a time (see `Device.serialized`). An effect that draws frames would either bypass that
+or hold up every other request to the light, so it leaves such a light out and logs a WARNING,
+while the other lights in the run carry on. If every light is left out, nothing starts.
+EffectColorloop writes each light once per step through the same queue as every other request,
+so it still runs on these lights, and so do EffectPulse and firmware effects.
+
 ### Effect Completion
 
 Effects complete in different ways:

@@ -24,7 +24,7 @@ from lifx.protocol import packets
 from lifx.protocol.header import LifxHeader
 from lifx.protocol.models import Serial
 from lifx.protocol.packets import Device
-from tests.conftest import HANG_GUARD_TIMEOUT
+from tests.conftest import HANG_GUARD_TIMEOUT, allow_parallel_requests
 
 
 async def _wait_for(predicate, deadline: float = 2.0) -> None:
@@ -1421,6 +1421,9 @@ class TestDiscoveryConnectionSerialUpdate:
         first: asyncio.Task[object] | None = None
         try:
             await conn.open()
+            # Two requests must be in flight at once, which a device of
+            # unknown firmware does not allow.
+            allow_parallel_requests(conn)
             # A request that is never answered, holding a placeholder key.
             other = asyncio.create_task(conn.request(Device.GetPower(), timeout=5.0))
             await _wait_for_pending(conn, 1)

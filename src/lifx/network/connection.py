@@ -26,6 +26,7 @@ from lifx.exceptions import (
     LifxTimeoutError,
     LifxUnsupportedCommandError,
 )
+from lifx.network import device_gate
 from lifx.network.address import (
     SocketAddress,
     family_for_sockaddr,
@@ -84,6 +85,7 @@ _ResponseT = TypeVar("_ResponseT", bound=Packet)
 
 # Constants for retry logic
 _STATE_UNHANDLED_PKT_TYPE: int = 223  # Device.StateUnhandled packet type
+_STATE_HOST_FIRMWARE_PKT_TYPE: int = Device.StateHostFirmware.PKT_TYPE
 # Idle timeout for multi-response streaming: stop streaming if no responses
 # arrive for this long after the first response. Read at runtime (not a
 # def-time default) inside the helper so tests can patch it for fast
@@ -991,6 +993,8 @@ class DeviceConnection:
         # Shared by reference with the transport, so transport warnings
         # emitted from here on name the device rather than the placeholder.
         self._peer.serial = serial
+        # From now on this address shares the serial's request gate.
+        device_gate.learn_serial(self._gate_address(), serial)
 
     def _adopt_learned_serial(self) -> None:
         """Switch the connection's correlation identity to the learned serial.
@@ -1014,6 +1018,31 @@ class DeviceConnection:
         self._is_discovery = False
         self._target_bytes = Serial.from_string(serial).to_protocol()
         self._send_target = self._target_bytes
+
+    def _gate_address(self) -> _EndpointKey:
+        """The endpoint this connection sends to, as a request-gate key."""
+        if self._send_address is not None:
+            return _endpoint_key(self._send_address)
+        return self.ip.partition("%")[0].lower(), self.port, 0
+
+    def _observe_host_firmware(self, header: LifxHeader, payload: bytes) -> None:
+        """Feed a StateHostFirmware reply's major version to the device's gate.
+
+        Any connection to a device can teach every other connection to it
+        whether the device is serialized (ADR 0003).
+        """
+        try:
+            state = cast(
+                "Device.StateHostFirmware", Device.StateHostFirmware.unpack(payload)
+            )
+        except Exception:
+            # A malformed reply teaches nothing; request_stream() reports it.
+            return
+        device_gate.observe_host_firmware(
+            Serial(value=header.target_serial).to_string(),
+            self._gate_address(),
+            state.version_major,
+        )
 
     async def _transmit_and_listen(
         self,
@@ -1131,6 +1160,22 @@ class DeviceConnection:
         has_yielded = False
         last_response_time = start
         tx_count = 0
+
+        # Serialized devices (ADR 0003): wait for this device's turn before
+        # the first send. The gate is shared by every connection to the
+        # device. Waiting counts against the deadline, and a request whose
+        # deadline passes here is never sent. A device known to be parallel
+        # passes at once.
+        try:
+            lease = await device_gate.gate_for(
+                self.serial, self._gate_address()
+            ).acquire(deadline)
+        except TimeoutError:
+            raise LifxTimeoutError(
+                f"No {timeout_noun} to {type(request).__name__} from {self.ip}: "
+                "the deadline passed while earlier requests to this "
+                "serialized device were in flight"
+            ) from None
 
         # Observer-only metadata clock (D-07/D-19): time.monotonic_ns() is
         # sampled purely for the private measurement callback above and
@@ -1314,6 +1359,12 @@ class DeviceConnection:
                 # by SETs would otherwise log the placeholder forever.
                 self._note_learned_serial(header)
 
+                # Learn whether the device is serialized from any
+                # StateHostFirmware reply, before the response is handed on,
+                # so requests waiting on a parallel device go at once.
+                if header.pkt_type == _STATE_HOST_FIRMWARE_PKT_TYPE:
+                    self._observe_host_firmware(header, payload)
+
                 if observer is not None:
                     observer(
                         "accepted",
@@ -1321,6 +1372,13 @@ class DeviceConnection:
                         dequeued_ns,
                         header.thread_connection,
                     )
+
+                # An acknowledged request is complete once it is answered, so
+                # a serialized device goes to its next request now rather
+                # than when this generator is closed.
+                if ack_required and lease is not None:
+                    lease.release()
+                    lease = None
 
                 # Yield response (can be from any transmission)
                 has_yielded = True
@@ -1342,6 +1400,10 @@ class DeviceConnection:
             for key in correlation_keys:
                 if self._pending_requests.get(key) is response_queue:
                     self._pending_requests.pop(key, None)
+            # Hand a serialized device to its next request. Only a request
+            # that went on the wire starts the gap before the next send.
+            if lease is not None:
+                lease.release(sent=tx_count > 0)
 
         # Wall deadline expired without ever yielding a response. The
         # "timeout" observation was already emitted at the break point above
@@ -1380,7 +1442,9 @@ class DeviceConnection:
         # Selected ONCE here (Phase 14 THREAD-02), not read inside the retry
         # loop -- see _current_request_observer().
         observer = _current_request_observer()
-        async for header, payload in self._transmit_and_listen(
+        # Closed explicitly, not left to garbage collection, so a caller that
+        # stops early releases a serialized device's request gate at once.
+        stream = self._transmit_and_listen(
             request,
             timeout,
             max_retries,
@@ -1388,8 +1452,10 @@ class DeviceConnection:
             res_required=True,
             timeout_noun="response",
             observer=observer,
-        ):
-            yield header, payload
+        )
+        async with aclosing(stream):
+            async for header, payload in stream:
+                yield header, payload
 
     async def _request_ack_stream_impl(
         self,
@@ -1551,81 +1617,82 @@ class DeviceConnection:
         packet_kind = getattr(packet, "_packet_kind", "OTHER")
 
         if packet_kind == "GET":
-            # Stream responses and unpack each
-            async for header, payload in self._request_stream_impl(
-                packet, timeout=timeout
-            ):
-                packet_class = get_packet_class(header.pkt_type)
-                if packet_class is None:
-                    raise LifxProtocolError(
-                        f"Unknown packet type {header.pkt_type} in response"
-                    )
+            # Stream responses and unpack each. Closed explicitly so a caller
+            # that stops early releases the device's request gate at once.
+            stream = self._request_stream_impl(packet, timeout=timeout)
+            async with aclosing(stream):
+                async for header, payload in stream:
+                    packet_class = get_packet_class(header.pkt_type)
+                    if packet_class is None:
+                        raise LifxProtocolError(
+                            f"Unknown packet type {header.pkt_type} in response"
+                        )
 
-                # Note: the serial of a connection opened without one is
-                # learned in _transmit_and_listen (every request path, not
-                # just GET) and adopted once no request is in flight.
+                    # Note: the serial of a connection opened without one is
+                    # learned in _transmit_and_listen (every request path, not
+                    # just GET) and adopted once no request is in flight.
 
-                # Unpack (labels are automatically decoded by Packet.unpack())
-                response_packet = packet_class.unpack(payload)
+                    # Unpack (labels are automatically decoded by Packet.unpack())
+                    response_packet = packet_class.unpack(payload)
 
-                # Only a CapabilityGetPacket is typed to resolve to
-                # StateUnhandled; any other Get raises on it instead.
-                if isinstance(
-                    response_packet, Device.StateUnhandled
-                ) and not isinstance(packet, CapabilityGetPacket):
-                    raise LifxUnsupportedCommandError(
-                        f"Device does not support {type(packet).__name__} "
-                        f"(packet type {response_packet.unhandled_type})"
-                    )
+                    # Only a CapabilityGetPacket is typed to resolve to
+                    # StateUnhandled; any other Get raises on it instead.
+                    if isinstance(
+                        response_packet, Device.StateUnhandled
+                    ) and not isinstance(packet, CapabilityGetPacket):
+                        raise LifxUnsupportedCommandError(
+                            f"Device does not support {type(packet).__name__} "
+                            f"(packet type {response_packet.unhandled_type})"
+                        )
 
-                # Log the request/reply cycle (as_dict is costly — skip
-                # building it unless DEBUG logging is enabled)
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug(
-                        {
-                            "class": "DeviceConnection",
-                            "method": "request_stream",
-                            "request": {
-                                "packet": type(packet).__name__,
-                                "values": packet.as_dict,
-                            },
-                            "reply": {
-                                "packet": type(response_packet).__name__,
-                                "values": response_packet.as_dict,
-                            },
-                            "serial": self.serial,
-                            "ip": self.ip,
-                        }
-                    )
+                    # Log the request/reply cycle (as_dict is costly — skip
+                    # building it unless DEBUG logging is enabled)
+                    if _LOGGER.isEnabledFor(logging.DEBUG):
+                        _LOGGER.debug(
+                            {
+                                "class": "DeviceConnection",
+                                "method": "request_stream",
+                                "request": {
+                                    "packet": type(packet).__name__,
+                                    "values": packet.as_dict,
+                                },
+                                "reply": {
+                                    "packet": type(response_packet).__name__,
+                                    "values": response_packet.as_dict,
+                                },
+                                "serial": self.serial,
+                                "ip": self.ip,
+                            }
+                        )
 
-                yield response_packet
+                    yield response_packet
 
         elif packet_kind == "SET":
             # Request acknowledgement
-            async for ack_result in self._request_ack_stream_impl(
-                packet, timeout=timeout
-            ):
-                # Log the request/ack cycle
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug(
-                        {
-                            "class": "DeviceConnection",
-                            "method": "request_stream",
-                            "request": {
-                                "packet": type(packet).__name__,
-                                "values": packet.as_dict,
-                            },
-                            "reply": {
-                                "packet": "Acknowledgement",
-                                "values": {},
-                            },
-                            "serial": self.serial,
-                            "ip": self.ip,
-                        }
-                    )
+            ack_stream = self._request_ack_stream_impl(packet, timeout=timeout)
+            async with aclosing(ack_stream):
+                async for ack_result in ack_stream:
+                    # Log the request/ack cycle
+                    if _LOGGER.isEnabledFor(logging.DEBUG):
+                        _LOGGER.debug(
+                            {
+                                "class": "DeviceConnection",
+                                "method": "request_stream",
+                                "request": {
+                                    "packet": type(packet).__name__,
+                                    "values": packet.as_dict,
+                                },
+                                "reply": {
+                                    "packet": "Acknowledgement",
+                                    "values": {},
+                                },
+                                "serial": self.serial,
+                                "ip": self.ip,
+                            }
+                        )
 
-                yield ack_result
-                return
+                    yield ack_result
+                    return
 
         else:
             # Handle special cases
@@ -1737,8 +1804,11 @@ class DeviceConnection:
             await conn.request(packets.Light.SetColor(color=hsbk, duration=1000))
             ```
         """
-        async for response in self.request_stream(packet, timeout):
-            return response
+        # Closed explicitly so a serialized device's request gate is released
+        # as soon as the first response arrives.
+        async with aclosing(self.request_stream(packet, timeout)) as stream:
+            async for response in stream:
+                return response
         raise LifxTimeoutError(f"No response to {type(packet).__name__} from {self.ip}")
 
     async def echo(self, payload: bytes) -> bytes:
