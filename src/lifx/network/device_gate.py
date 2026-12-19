@@ -227,7 +227,11 @@ class DeviceGate:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
-            await asyncio.wait_for(waiter.future, remaining)
+            # Not asyncio.wait_for(): on Python 3.11 it returns the future's
+            # result, dropping the cancellation, when the future completes
+            # in the same loop turn as the task is cancelled.
+            async with asyncio.timeout(remaining):
+                await waiter.future
         except BaseException:
             with _LOCK:
                 # A merge may have moved the waiter to another gate.
