@@ -190,6 +190,26 @@ class TestTimeoutsAndCancellation:
         assert after is not None
         after.release()
 
+    async def test_a_gap_that_overruns_the_deadline_times_out_unsent(
+        self, short_gap: float
+    ) -> None:
+        gate = device_gate.gate_for(SERIAL, None)
+        lease = await gate.acquire(_deadline())
+        assert lease is not None
+        lease.release()
+
+        # The gap fits the deadline, but a busy loop resumes the request
+        # only after the deadline has passed.
+        loop = asyncio.get_running_loop()
+        loop.call_later(short_gap / 4, time.sleep, short_gap * 2)
+        with pytest.raises(TimeoutError):
+            await gate.acquire(_deadline(short_gap * 1.5))
+
+        assert gate._holders == 0
+        after = await gate.acquire(_deadline())
+        assert after is not None
+        after.release()
+
     async def test_a_past_deadline_fails_at_once(self, no_gap: None) -> None:
         gate = device_gate.gate_for(SERIAL, None)
         lease = await gate.acquire(_deadline())
@@ -331,7 +351,7 @@ class TestKeys:
         assert device_gate.gate_for("000000000000", ADDRESS) is serial_gate
 
     async def test_an_address_gate_moves_to_the_serial_once_learned(
-        self, no_gap: None
+        self, short_gap: float
     ) -> None:
         address_gate = device_gate.gate_for(None, ADDRESS)
         device_gate.observe_host_firmware(None, ADDRESS, 1)
@@ -351,10 +371,77 @@ class TestKeys:
         assert serial_gate is not address_gate
         # What the stand-in learned carries over.
         assert serial_gate.serialized is True
-        # The request already waiting keeps the gate it started on.
-        await asyncio.wait_for(asyncio.gather(holder, waiting), timeout=2.0)
-        assert recorder.order == ["holder", "waiting"]
+
+        # A request made through the serial joins the same queue as the ones
+        # already holding or waiting on the stand-in.
+        after = asyncio.ensure_future(recorder.request("after", serial_gate))
+        await asyncio.wait_for(asyncio.gather(holder, waiting, after), timeout=2.0)
+
+        assert recorder.order == ["holder", "waiting", "after"]
         assert recorder.most_active == 1
+        spans = sorted(recorder.spans, key=lambda span: span[1])
+        for (_, _, previous_end), (_, next_start, _) in zip(
+            spans, spans[1:], strict=False
+        ):
+            assert next_start - previous_end >= short_gap * 0.9
+
+    async def test_a_merge_waits_for_requests_in_flight_on_both_gates(
+        self, no_gap: None
+    ) -> None:
+        serial_gate = device_gate.gate_for(SERIAL, None)
+        address_gate = device_gate.gate_for(None, ADDRESS)
+        device_gate.observe_host_firmware(SERIAL, None, 1)
+        device_gate.observe_host_firmware(None, ADDRESS, 1)
+        # One connection by serial and one by address each have a request
+        # in flight before anything ties the address to the serial.
+        on_serial = await serial_gate.acquire(_deadline())
+        on_address = await address_gate.acquire(_deadline())
+        assert on_serial is not None
+        assert on_address is not None
+        queued = asyncio.ensure_future(address_gate.acquire(_deadline()))
+        await asyncio.sleep(0)
+
+        device_gate.learn_serial(ADDRESS, SERIAL)
+        fresh = asyncio.ensure_future(serial_gate.acquire(_deadline()))
+        await asyncio.sleep(0.02)
+        assert not queued.done()
+        assert not fresh.done()
+
+        on_serial.release()
+        await asyncio.sleep(0.02)
+        # One request is still in flight on the merged gate.
+        assert not queued.done()
+        assert not fresh.done()
+
+        on_address.release()
+        first = await asyncio.wait_for(queued, timeout=1.0)
+        assert first is not None
+        await asyncio.sleep(0.02)
+        assert not fresh.done()
+        first.release()
+        second = await asyncio.wait_for(fresh, timeout=1.0)
+        assert second is not None
+        second.release()
+        assert serial_gate._holders == 0
+
+    async def test_a_waiter_that_gives_up_after_a_merge_leaves_the_queue(
+        self, no_gap: None
+    ) -> None:
+        address_gate = device_gate.gate_for(None, ADDRESS)
+        holder = await address_gate.acquire(_deadline())
+        assert holder is not None
+        doomed = asyncio.ensure_future(address_gate.acquire(_deadline()))
+        await asyncio.sleep(0)
+
+        device_gate.learn_serial(ADDRESS, SERIAL)
+        doomed.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await doomed
+
+        serial_gate = device_gate.gate_for(SERIAL, None)
+        assert not serial_gate._waiters
+        holder.release()
+        assert serial_gate._holders == 0
 
     async def test_a_known_serial_keeps_its_own_verdict_on_merge(self) -> None:
         device_gate.observe_host_firmware(SERIAL, None, 3)
@@ -459,7 +546,7 @@ class TestConnectionUsesTheGate:
             await conn.close()
 
         gate = device_gate.gate_for(SERIAL, None)
-        assert gate._busy is False
+        assert gate._holders == 0
         lease = await gate.acquire(_deadline(1.0))
         assert lease is not None
         lease.release()

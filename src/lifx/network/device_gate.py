@@ -11,7 +11,8 @@ One process-wide registry holds a gate per device, keyed by serial, so every
 ``DeviceConnection`` to the same bulb shares one queue however it was opened.
 A connection opened by address alone (the all-zero placeholder serial) uses
 the gate its address points to, or a gate keyed by the address until a reply
-reveals the serial.
+reveals the serial. That gate is then merged into the serial's gate, requests
+in flight and waiting included, so the device still has a single queue.
 
 Each gate holds one of three verdicts:
 
@@ -104,25 +105,49 @@ class DeviceGate:
     """The request gate for one device.
 
     Use :func:`gate_for` to get one; never construct it directly.
+
+    An address-keyed gate that learns its serial is merged into the serial's
+    gate: its holders, waiters and gap move across and it forwards to that
+    gate from then on, so a device never has two live queues.
     """
 
-    __slots__ = ("_busy", "_hint", "_name", "_next_start", "_observed", "_waiters")
+    __slots__ = (
+        "_hint",
+        "_holders",
+        "_merged_into",
+        "_name",
+        "_next_start",
+        "_observed",
+        "_waiters",
+    )
 
     def __init__(self, name: str) -> None:
         self._name = name
         self._observed: bool | None = None
         self._hint: bool | None = None
-        self._busy = False
+        # Requests holding this gate. Only ever 0 or 1, except after merging
+        # two gates that each had a request in flight.
+        self._holders = 0
         # monotonic time before which the next send must not start
         self._next_start = 0.0
         self._waiters: deque[_Waiter] = deque()
+        # The gate this one was merged into, if any.
+        self._merged_into: DeviceGate | None = None
+
+    def _live(self) -> DeviceGate:
+        """The gate that now holds this device's queue."""
+        gate = self
+        while gate._merged_into is not None:
+            gate = gate._merged_into
+        return gate
 
     @property
     def serialized(self) -> bool | None:
         """The effective verdict: observed if seen, else the hint, else None."""
-        if self._observed is not None:
-            return self._observed
-        return self._hint
+        gate = self._live()
+        if gate._observed is not None:
+            return gate._observed
+        return gate._hint
 
     def _gating(self) -> bool:
         return self.serialized is not False
@@ -144,14 +169,15 @@ class DeviceGate:
         """
         loop = asyncio.get_running_loop()
         with _LOCK:
-            if not self._gating():
+            gate = self._live()
+            if not gate._gating():
                 return None
-            if not self._busy and not self._waiters:
-                self._busy = True
+            if not gate._holders and not gate._waiters:
+                gate._holders = 1
                 waiter = None
             else:
                 waiter = _Waiter(loop.create_future())
-                self._waiters.append(waiter)
+                gate._waiters.append(waiter)
 
         if waiter is not None:
             try:
@@ -161,20 +187,32 @@ class DeviceGate:
                 await asyncio.wait_for(waiter.future, remaining)
             except BaseException:
                 with _LOCK:
+                    # A merge may have moved the waiter to another gate.
+                    gate = self._live()
                     if waiter.state == _OWNER:
                         # Handed the gate just as it gave up: pass it on.
-                        self._release_locked(sent=False)
+                        gate._release_locked(sent=False)
                     elif waiter.state == _WAITING:
-                        self._waiters.remove(waiter)
+                        gate._waiters.remove(waiter)
                     waiter.state = _GONE
                 raise
             if waiter.state == _PASS:
                 return None
 
-        # This request owns the gate. Keep the gap after the previous one.
-        delay = self._next_start - time.monotonic()
-        if delay > 0:
-            if time.monotonic() + delay >= deadline:
+        # This request owns the gate. Keep the gap after the previous one,
+        # and never send once the deadline has passed: the loop may resume
+        # this request well after the sleep it asked for.
+        while True:
+            with _LOCK:
+                next_start = self._live()._next_start
+            now = time.monotonic()
+            if now >= deadline:
+                self._release(sent=False)
+                raise TimeoutError
+            delay = next_start - now
+            if delay <= 0:
+                return Lease(self)
+            if now + delay >= deadline:
                 self._release(sent=False)
                 raise TimeoutError
             try:
@@ -182,16 +220,19 @@ class DeviceGate:
             except BaseException:
                 self._release(sent=False)
                 raise
-        return Lease(self)
 
     def _release(self, *, sent: bool) -> None:
         with _LOCK:
-            self._release_locked(sent=sent)
+            self._live()._release_locked(sent=sent)
 
     def _release_locked(self, *, sent: bool) -> None:
         if sent:
-            self._next_start = time.monotonic() + SERIALIZED_REQUEST_GAP
-        self._busy = False
+            self._next_start = max(
+                self._next_start, time.monotonic() + SERIALIZED_REQUEST_GAP
+            )
+        # Every lease and every waiter handed the gate is counted in
+        # _holders, and a lease releases at most once.
+        self._holders -= 1
         self._hand_off_locked()
 
     def _hand_off_locked(self) -> None:
@@ -204,51 +245,70 @@ class DeviceGate:
                 waiter.state = _PASS
                 _wake(waiter)
             return
-        if self._busy:
+        if self._holders:
             return
         while self._waiters:
             waiter = self._waiters.popleft()
             waiter.state = _OWNER
             if _wake(waiter):
-                self._busy = True
+                self._holders = 1
                 return
             # Its loop has closed, so it can never run: try the next one.
             waiter.state = _GONE
 
+    def _merge_into_locked(self, target: DeviceGate) -> None:
+        """Move this gate's state into ``target`` and forward to it."""
+        # What the stand-in learned fills in what the target does not know.
+        if target._observed is None:
+            target._observed = self._observed
+        if target._hint is None:
+            target._hint = self._hint
+        # Requests in flight on either gate hold the merged one, so nothing
+        # new is sent until all of them complete.
+        target._holders += self._holders
+        target._next_start = max(target._next_start, self._next_start)
+        target._waiters.extend(self._waiters)
+        self._waiters.clear()
+        self._holders = 0
+        self._merged_into = target
+        target._hand_off_locked()
+
     def _set_observed(self, value: bool) -> None:
         with _LOCK:
-            previous = self.serialized
-            if self._hint is not None and self._hint != value:
+            gate = self._live()
+            previous = gate.serialized
+            if gate._hint is not None and gate._hint != value:
                 _LOGGER.warning(
                     {
                         "class": "DeviceGate",
                         "method": "observe",
                         "action": "hint_overridden",
                         "values": {
-                            "device": self._name,
-                            "hint": self._hint,
+                            "device": gate._name,
+                            "hint": gate._hint,
                             "observed": value,
                         },
                     }
                 )
-            self._observed = value
+            gate._observed = value
             if previous != value:
                 _LOGGER.debug(
                     {
                         "class": "DeviceGate",
                         "method": "observe",
                         "action": "verdict",
-                        "values": {"device": self._name, "serialized": value},
+                        "values": {"device": gate._name, "serialized": value},
                     }
                 )
-            self._hand_off_locked()
+            gate._hand_off_locked()
 
     def _set_hint(self, value: bool | None) -> None:
         with _LOCK:
+            gate = self._live()
             if (
                 value is not None
-                and self._observed is not None
-                and self._observed != value
+                and gate._observed is not None
+                and gate._observed != value
             ):
                 _LOGGER.warning(
                     {
@@ -256,14 +316,14 @@ class DeviceGate:
                         "method": "hint",
                         "action": "hint_ignored",
                         "values": {
-                            "device": self._name,
+                            "device": gate._name,
                             "hint": value,
-                            "observed": self._observed,
+                            "observed": gate._observed,
                         },
                     }
                 )
-            self._hint = value
-            self._hand_off_locked()
+            gate._hint = value
+            gate._hand_off_locked()
 
 
 class Lease:
@@ -308,12 +368,10 @@ def _serial_gate_locked(serial: str, address: EndpointKey | None) -> DeviceGate:
         _aliases[address] = serial
         stand_in = _by_address.pop(address, None)
         if stand_in is not None:
-            # Carry what the stand-in learned over to the serial's gate.
-            # Requests already waiting on the stand-in keep it.
-            if gate._observed is None:
-                gate._observed = stand_in._observed
-            if gate._hint is None:
-                gate._hint = stand_in._hint
+            # One queue per device: requests holding or waiting on the
+            # stand-in move to the serial's gate, which they share with
+            # every request made through the serial from now on.
+            stand_in._merge_into_locked(gate)
     return gate
 
 
