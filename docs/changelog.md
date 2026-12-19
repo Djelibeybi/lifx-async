@@ -2,6 +2,23 @@
 
 <!-- version list -->
 
+## v8.1.5 (2026-12-19)
+
+### Bug Fixes
+
+- Hold back a request in its gap when a merge adds another holder
+  ([`ff25be8`](https://github.com/Djelibeybi/lifx-async/commit/ff25be82bd1f2e4c97106750588a407c699696b2))
+
+- Keep a queued request's cancellation on Python 3.11
+  ([`ab01615`](https://github.com/Djelibeybi/lifx-async/commit/ab01615b5589fa248cd8b3b643a9bd1b9c121e05))
+
+- Keep one request queue per device when an address learns its serial
+  ([`d252ad8`](https://github.com/Djelibeybi/lifx-async/commit/d252ad81c506c57e95900cb6349deffd76d22365))
+
+- Send one request at a time to host firmware 1.x devices
+  ([`8b56a5f`](https://github.com/Djelibeybi/lifx-async/commit/8b56a5fc1082ac493f962a07192468c277a7d315))
+
+
 ## v8.1.4 (2026-12-08)
 
 ### Bug Fixes
