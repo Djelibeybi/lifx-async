@@ -405,6 +405,7 @@ class MultiZoneLight(PaintTracking, Light):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> None:
         """Initialize MultiZoneLight with additional state attributes.
 
@@ -422,6 +423,7 @@ class MultiZoneLight(PaintTracking, Light):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         # MultiZone-specific state storage
         self._zone_count: int | None = None

@@ -253,6 +253,20 @@ to avoid the wake tail is your application's choice. See
 for the full guidance, including how to identify gen4 devices and an optional
 polling recipe.
 
+### Why does setup take longer on my Color 1000?
+
+Lights on host firmware major version 1, such as the Color 1000 and Color 1000 BR30, reboot when a
+request reaches them while they are still answering the previous one. lifx-async sends them one
+request at a time, with a 20 ms pause after each answer, through one queue shared by every
+connection to the light in your process. Setup on these lights takes a few hundred milliseconds
+rather than about 50 ms, and the light stays up. `device.serialized` is `True` for these lights.
+
+Until the library knows a light's firmware, it treats the light the same way, and setup asks for
+the host firmware alone first. A newer light then runs the rest of setup in parallel, so it pays
+about one extra round trip on first contact. If you store `device.serialized` for each light,
+pass it back as `serialized=` to the constructor, `from_ip()` or `connect()` to skip that first
+request. A reply from the light always outranks the value you pass.
+
 ## Troubleshooting
 
 ### I get `LifxTimeoutError`

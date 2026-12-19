@@ -38,6 +38,7 @@ from lifx.devices.ceiling import CeilingLight
 from lifx.devices.matrix import MatrixLight
 from lifx.devices.mirror import MirrorLight
 from lifx.exceptions import LifxConnectionError, LifxNetworkError, LifxTimeoutError
+from lifx.network import device_gate
 from lifx.network.connection import DeviceConnection
 from lifx.network.discovery.mdns.discovery import _override_mdns_service_source
 
@@ -781,6 +782,29 @@ def emulator_devices(
         ),
     ]
     return DeviceGroup(devices)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_device_gates() -> Iterator[None]:
+    """Give every test its own process-wide request-gate registry (ADR 0003).
+
+    The registry outlives any one connection on purpose, so without this a
+    firmware verdict or hint learned in one test would carry into the next
+    test that reuses the same synthetic serial or address.
+    """
+    device_gate._reset()
+    yield
+    device_gate._reset()
+
+
+def allow_parallel_requests(conn: DeviceConnection) -> None:
+    """Mark a connection's device as parallel, so its requests overlap.
+
+    A device whose firmware is not yet known gets one request at a time.
+    Tests that exercise how one connection correlates several requests in
+    flight at once, rather than the request gate, call this first.
+    """
+    device_gate.gate_for(conn.serial, conn._gate_address())._set_hint(False)
 
 
 @pytest.fixture(autouse=True)

@@ -98,6 +98,7 @@ class InfraredLight(Light):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> None:
         """Initialize InfraredLight with additional state attributes.
 
@@ -115,6 +116,7 @@ class InfraredLight(Light):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         # Infrared-specific state storage
         self._infrared: float | None = None

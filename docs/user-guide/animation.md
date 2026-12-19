@@ -111,6 +111,21 @@ replies, or an mDNS record that says Thread. A light the library has not heard f
 refused. With `enable_thread=True` the frames go out without a warning. The deprecated
 `for_matrix()`, `for_multizone()` and `for_light()` factories take the same keyword.
 
+## Lights on Host Firmware 1.x
+
+Lights on host firmware major version 1, such as the Color 1000 and Color 1000 BR30, reboot when a
+packet reaches them while they are still answering the previous one. The library keeps their
+requests apart (see `Device.serialized`), but the Animator sends frames over its own socket,
+outside that queue. So `prepare()` and `send_frame()` refuse a light known to be on 1.x with
+`LifxUnsupportedCommandError`, unless you opt in:
+
+```python
+animator = await device.animator.prepare(enable_serialized=True)
+```
+
+Once you opt in, `send_frame()` streams to the light too. A light whose firmware the library does
+not know yet is not refused. The deprecated factories take the same keyword.
+
 ## Multi-Tile Canvas
 
 For devices with multiple tiles (like the original 5-tile LIFX Tile), the animator automatically

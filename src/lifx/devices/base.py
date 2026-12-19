@@ -32,6 +32,7 @@ from lifx.exceptions import (
     LifxTimeoutError,
     LifxUnsupportedCommandError,
 )
+from lifx.network import device_gate
 from lifx.network.address import validate_address, validate_port
 from lifx.network.connection import DeviceConnection
 from lifx.products.registry import ProductInfo, get_product
@@ -535,6 +536,12 @@ OptionalT = TypeVar("OptionalT")
 #: Result type of a single scheduled state request.
 _T = TypeVar("_T")
 
+
+async def _already(value: _T) -> _T:
+    """Return a value already in hand, as a schedulable request."""
+    return value
+
+
 #: State packet a Get resolves to once StateUnhandled is ruled out.
 _StateT = TypeVar("_StateT", bound=Packet)
 
@@ -613,6 +620,7 @@ class Device(Generic[StateT]):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> None:
         """Initialize device.
 
@@ -640,6 +648,10 @@ class Device(Generic[StateT]):
                 initialized or refreshed, leaving ``state.ambient_light`` None
                 when False (the default). Only lights expose the sensor, so this
                 is ignored by the base ``Device`` class.
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
 
         Raises:
             ValueError: If any parameter is invalid
@@ -689,6 +701,12 @@ class Device(Generic[StateT]):
             timeout=timeout,
             max_retries=max_retries,
         )
+
+        # A caller that already knows whether the device is serialized (Home
+        # Assistant can store it per bulb) skips the firmware probe. A verdict
+        # seen in a reply always outranks it.
+        if serialized is not None:
+            device_gate.set_hint(self.serial, serialized)
 
         # State storage: Cached values from device
         self._ping_counter = itertools.count()
@@ -819,6 +837,7 @@ class Device(Generic[StateT]):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> Self:
         """Create and return an instance for the given IP address.
 
@@ -838,6 +857,10 @@ class Device(Generic[StateT]):
                 evidenced connectivity during state initialization
             fetch_ambient_light: Query the ambient light sensor during state
                 initialization (lights only)
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
 
         Returns:
             Device instance ready to use with async context manager
@@ -882,6 +905,7 @@ class Device(Generic[StateT]):
                             fetch_thread_info=fetch_thread_info,
                             fetch_radio_info=fetch_radio_info,
                             fetch_ambient_light=fetch_ambient_light,
+                            serialized=serialized,
                         )
                 else:
                     # The device answered, just not with StateService, so the
@@ -906,6 +930,7 @@ class Device(Generic[StateT]):
                 fetch_thread_info=fetch_thread_info,
                 fetch_radio_info=fetch_radio_info,
                 fetch_ambient_light=fetch_ambient_light,
+                serialized=serialized,
             )
 
         raise LifxDeviceNotFoundError()
@@ -923,6 +948,7 @@ class Device(Generic[StateT]):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> Light | HevLight | InfraredLight | MultiZoneLight | MatrixLight | CeilingLight:
         """Create a device instance with the correct type for the given IP.
 
@@ -947,6 +973,10 @@ class Device(Generic[StateT]):
                 evidenced connectivity during state initialization
             fetch_ambient_light: Query the ambient light sensor during state
                 initialization (lights only)
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
 
         Returns:
             Device instance of the correct subclass, ready to use with
@@ -1026,6 +1056,7 @@ class Device(Generic[StateT]):
             port=port,
             timeout=timeout,
             max_retries=max_retries,
+            serialized=serialized,
         )
 
         try:
@@ -1053,6 +1084,7 @@ class Device(Generic[StateT]):
                 fetch_thread_info=fetch_thread_info,
                 fetch_radio_info=fetch_radio_info,
                 fetch_ambient_light=fetch_ambient_light,
+                serialized=serialized,
             )
 
             if not is_known_product(version.product):
@@ -2548,8 +2580,27 @@ class Device(Generic[StateT]):
         state = await self.connection.request(packets.Device.GetWifiInfo())
         return state.signal
 
+    async def _probe_host_firmware(self) -> FirmwareInfo | None:
+        """Ask a device of unknown firmware for its host firmware, alone.
+
+        Sent before the setup burst, so a device that cannot take overlapping
+        requests is known before the burst reaches it, and a device that can
+        is released to run the burst in parallel. Skipped once the device's
+        verdict is known, from a reply or a caller's hint. See
+        :attr:`serialized`.
+
+        Returns:
+            The host firmware when it was fetched, else None
+        """
+        if self.serialized is not None:
+            return None
+        return await self.get_host_firmware()
+
     def _schedule_common_requests(
-        self, pending: list[asyncio.Future[Any]]
+        self,
+        pending: list[asyncio.Future[Any]],
+        *,
+        host_firmware: FirmwareInfo | None = None,
     ) -> _CommonStateRequests:
         """Start the state requests every device shares.
 
@@ -2563,12 +2614,19 @@ class Device(Generic[StateT]):
 
         Args:
             pending: List collecting every scheduled task for cleanup
+            host_firmware: Host firmware :meth:`_probe_host_firmware` just
+                fetched, used instead of asking again
 
         Returns:
             The scheduled tasks, to be resolved by :meth:`_resolve_common_requests`
         """
         return _CommonStateRequests(
-            host_firmware=self._schedule_request(self.get_host_firmware(), pending),
+            host_firmware=self._schedule_request(
+                self.get_host_firmware()
+                if host_firmware is None
+                else _already(host_firmware),
+                pending,
+            ),
             wifi_firmware=self._schedule_request(
                 self._request_wifi_firmware(), pending
             ),
@@ -2652,8 +2710,9 @@ class Device(Generic[StateT]):
             LifxDeviceNotFoundError: If device cannot be reached
             LifxProtocolError: If responses are invalid
         """
+        probed = await self._probe_host_firmware()
         pending: list[asyncio.Future[Any]] = []
-        requests = self._schedule_common_requests(pending)
+        requests = self._schedule_common_requests(pending, host_firmware=probed)
         label_task = self._schedule_request(self.get_label(), pending)
         power_task = self._schedule_request(self.get_power(), pending)
 
@@ -2793,6 +2852,36 @@ class Device(Generic[StateT]):
         elif self._label is not None:
             return self._label
         return None
+
+    @property
+    def serialized(self) -> bool | None:
+        """Whether this device takes one request at a time.
+
+        A device whose host firmware major version is 1 (the Color 1000 and
+        Color 1000 BR30, for example) reboots when a request reaches it while
+        it is still answering the previous one. The library therefore sends
+        it one request at a time, with a short pause after each, through one
+        queue shared by every connection to the device in this process.
+
+        ``True`` for host firmware major version 1, ``False`` for any other,
+        and ``None`` while the firmware is not known yet. A device of unknown
+        firmware is also sent one request at a time, and its setup asks for
+        the host firmware alone first, so a newer device pays about one extra
+        round trip on first contact.
+
+        The value comes from any ``StateHostFirmware`` reply the device has
+        sent on any connection, or from a hint set here or passed as
+        ``serialized=`` to the constructor, ``from_ip()`` or ``connect()``. A
+        caller that stores the verdict per device (it cannot change: 1.x
+        firmware cannot be upgraded to 2.x) passes it back to skip the probe.
+        A reply always outranks a hint, and a WARNING is logged when the two
+        disagree. Setting ``None`` clears the hint.
+        """
+        return device_gate.serialized(self.serial)
+
+    @serialized.setter
+    def serialized(self, value: bool | None) -> None:
+        device_gate.set_hint(self.serial, value)
 
     @property
     def connectivity(self) -> Connectivity:

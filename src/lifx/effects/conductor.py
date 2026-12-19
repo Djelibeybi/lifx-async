@@ -767,6 +767,23 @@ class Conductor(OverlapRules):
             light, component = resolve(participant)
             if component is not None and not isinstance(effect, FrameEffect):
                 is_compatible = False
+            elif _streams_to_serialized(effect, light):
+                _LOGGER.warning(
+                    {
+                        "class": "Conductor",
+                        "method": "_filter_compatible_lights",
+                        "action": "skip_serialized",
+                        "values": {
+                            "serial": light.serial,
+                            "effect": type(effect).__name__,
+                            "reason": (
+                                "host firmware 1.x takes one request at a time; "
+                                "streamed frames would reboot it"
+                            ),
+                        },
+                    }
+                )
+                return (participant, False)
             else:
                 is_compatible = await effect.is_light_compatible(light)
 
@@ -859,8 +876,9 @@ class Conductor(OverlapRules):
                         )
                     )
                 continue
-            # start() and add_lights() already applied the Thread guard.
-            animator = await participant.animator.prepare(enable_thread=True)
+            # start() and add_lights() already applied the Thread guard, and
+            # left serialized lights out of effects that stream frames.
+            animator = await participant.animator._prepare_geometry()
             writers.append(animator._writer(duration_ms=duration_ms))
 
         return writers
@@ -868,6 +886,25 @@ class Conductor(OverlapRules):
     def __repr__(self) -> str:
         """String representation of Conductor."""
         return f"Conductor(running_effects={len(self._running)})"
+
+
+def _streams_to_serialized(effect: LIFXEffect, light: Light) -> bool:
+    """Whether an effect would stream frames to a serialized light.
+
+    A light on host firmware major version 1 reboots when packets reach it
+    while it is still answering the previous one (ADR 0003). Its requests
+    go one at a time through a shared queue, and frames go out over the
+    Animator's own socket, outside it. A frame-streaming effect therefore
+    leaves such a light out, with a WARNING, rather than streaming to it or
+    sending its frames through the queue, where they would hold up every
+    other request to the light. An effect that writes each light only now
+    and then (EffectColorloop) goes through the queue and still runs.
+    """
+    return (
+        isinstance(effect, FrameEffect)
+        and effect._streams_frames
+        and light.serialized is True
+    )
 
 
 def _refuse_thread_frames(

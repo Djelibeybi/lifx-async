@@ -52,7 +52,8 @@ from lifx.animation.packets import (
 from lifx.animation.slots import ComponentSlot, HeldTile, SlotFade
 from lifx.color import HSBK
 from lifx.const import LIFX_UDP_PORT
-from lifx.exceptions import LifxNetworkError
+from lifx.exceptions import LifxNetworkError, LifxUnsupportedCommandError
+from lifx.network import device_gate
 from lifx.network.address import (
     SocketAddress,
     family_for_sockaddr,
@@ -453,6 +454,11 @@ class Animator:
         # errors never reach the render loop.
         validate_address(ip)
         self._serial = serial
+        self._serial_hex = serial.to_string()
+        # Set by an explicit prepare(enable_serialized=True) or
+        # for_light(enable_serialized=True): frames may go to a serialized
+        # device (host firmware 1.x) even though they bypass its request gate.
+        self._serialized_opt_in = False
 
         # Protocol source ID (unique per-session, identifies this client)
         self._source = allocate_source()
@@ -505,7 +511,9 @@ class Animator:
             animator._install(*geometry)
         return animator
 
-    async def prepare(self, *, enable_thread: bool = False) -> Animator:
+    async def prepare(
+        self, *, enable_thread: bool = False, enable_serialized: bool = False
+    ) -> Animator:
         """Query the device for its geometry, once, and get ready to draw.
 
         A light's Animator learns its tile layout or zone count from the
@@ -520,9 +528,19 @@ class Animator:
         is not built for a steady stream of frames. A light not yet heard
         from is not refused.
 
+        A serialized light (host firmware major version 1; see
+        `Device.serialized`) is refused unless the caller passes
+        ``enable_serialized=True``. Such a light reboots when a packet reaches
+        it while it is still answering the previous one, and frames go out
+        over the Animator's own socket, outside the queue that keeps its
+        other requests apart. A light whose firmware is not known yet is not
+        refused. Opting in also lets `send_frame()` stream to it.
+
         Args:
             enable_thread: Stream to a light evidenced as Thread anyway.
                 Off by default.
+            enable_serialized: Stream to a serialized light anyway. Off by
+                default.
 
         Returns:
             This Animator, so `animator = await device.animator.prepare()`
@@ -532,7 +550,8 @@ class Animator:
             ValueError: If a matrix light reports no tiles, or a multizone
                 light does not support the extended multizone protocol.
             LifxUnsupportedCommandError: If the light is evidenced as Thread
-                and ``enable_thread`` is False
+                and ``enable_thread`` is False, or is serialized and
+                ``enable_serialized`` is False
 
         Example:
             ```python
@@ -545,9 +564,24 @@ class Animator:
             ```
         """
         device = self._device
+        if device is not None:
+            device._refuse_thread_frames(
+                "Animator.prepare()", enable_thread=enable_thread
+            )
+        self._refuse_serialized("Animator.prepare()", enable_serialized)
         if device is None:
             return self
-        device._refuse_thread_frames("Animator.prepare()", enable_thread=enable_thread)
+        return await self._prepare_geometry()
+
+    async def _prepare_geometry(self) -> Animator:
+        """Resolve the device's geometry and announce the frames, unchecked.
+
+        The effects conductor calls this directly: it applies its own Thread
+        guard, and leaves serialized lights out of effects that stream frames.
+        """
+        device = self._device
+        if device is None:
+            return self
         if self._geometry is None:
             framebuffer, packet_generator = await device._query_animation_geometry()
             # A concurrent prepare() may have finished first; keep its templates.
@@ -568,6 +602,7 @@ class Animator:
         duration_ms: int = 0,
         *,
         enable_thread: bool = False,
+        enable_serialized: bool = False,
     ) -> Animator:
         """Return the device's Animator, prepared for a MatrixLight.
 
@@ -581,17 +616,20 @@ class Animator:
                 instant), applied to frames sent through `send_frame()`.
             enable_thread: Stream to a light evidenced as Thread anyway;
                 see `prepare()`. Off by default.
+            enable_serialized: Stream to a serialized light anyway; see
+                `prepare()`. Off by default.
 
         Returns:
             The device's Animator
 
         Raises:
             LifxUnsupportedCommandError: If the device is evidenced as Thread
-                and ``enable_thread`` is False
+                and ``enable_thread`` is False, or is serialized and
+                ``enable_serialized`` is False
             ValueError: If the device reports no tiles
         """
         _warn_deprecated("for_matrix")
-        return await cls._borrow(device, duration_ms, enable_thread)
+        return await cls._borrow(device, duration_ms, enable_thread, enable_serialized)
 
     @classmethod
     async def for_multizone(
@@ -600,6 +638,7 @@ class Animator:
         duration_ms: int = 0,
         *,
         enable_thread: bool = False,
+        enable_serialized: bool = False,
     ) -> Animator:
         """Return the device's Animator, prepared for a MultiZoneLight.
 
@@ -614,24 +653,33 @@ class Animator:
                 instant), applied to frames sent through `send_frame()`.
             enable_thread: Stream to a light evidenced as Thread anyway;
                 see `prepare()`. Off by default.
+            enable_serialized: Stream to a serialized light anyway; see
+                `prepare()`. Off by default.
 
         Returns:
             The device's Animator
 
         Raises:
             LifxUnsupportedCommandError: If the device is evidenced as Thread
-                and ``enable_thread`` is False
+                and ``enable_thread`` is False, or is serialized and
+                ``enable_serialized`` is False
             ValueError: If device doesn't support extended multizone
         """
         _warn_deprecated("for_multizone")
-        return await cls._borrow(device, duration_ms, enable_thread)
+        return await cls._borrow(device, duration_ms, enable_thread, enable_serialized)
 
     @classmethod
     async def _borrow(
-        cls, device: Light, duration_ms: int, enable_thread: bool
+        cls,
+        device: Light,
+        duration_ms: int,
+        enable_thread: bool,
+        enable_serialized: bool,
     ) -> Animator:
         """Prepare the device's Animator and set its transition duration."""
-        animator = await device.animator.prepare(enable_thread=enable_thread)
+        animator = await device.animator.prepare(
+            enable_thread=enable_thread, enable_serialized=enable_serialized
+        )
         animator.duration_ms = duration_ms
         return animator
 
@@ -642,6 +690,7 @@ class Animator:
         duration_ms: int = 0,
         *,
         enable_thread: bool = False,
+        enable_serialized: bool = False,
     ) -> Animator:
         """Return the device's Animator for a single Light device.
 
@@ -655,13 +704,16 @@ class Animator:
                 instant), applied to frames sent through `send_frame()`.
             enable_thread: Stream to a light evidenced as Thread anyway;
                 see `prepare()`. Off by default.
+            enable_serialized: Stream to a serialized light anyway; see
+                `prepare()`. Off by default.
 
         Returns:
             The device's Animator
 
         Raises:
             LifxUnsupportedCommandError: If the device is evidenced as Thread
-                and ``enable_thread`` is False
+                and ``enable_thread`` is False, or is serialized and
+                ``enable_serialized`` is False
             RuntimeError: If the device is a matrix or multizone light whose
                 Animator has not been prepared yet; await
                 `device.animator.prepare()` instead.
@@ -671,9 +723,45 @@ class Animator:
             "Animator.for_light()", enable_thread=enable_thread
         )
         animator = device.animator
+        animator._refuse_serialized("Animator.for_light()", enable_serialized)
         animator._require_geometry()
         animator.duration_ms = duration_ms
         return animator
+
+    def _refuse_serialized(self, caller: str, enable_serialized: bool) -> None:
+        """Refuse to stream to a serialized device unless the caller opts in.
+
+        A device on host firmware major version 1 reboots when a packet
+        reaches it while it is still answering the previous one. Frames go
+        out over this Animator's own socket, outside the request gate that
+        keeps the device's other requests apart (ADR 0003), so streaming to
+        it needs an explicit opt-in, the way ``enable_thread`` works for
+        Thread devices. A device whose firmware is not known yet is not
+        refused.
+
+        Args:
+            caller: The entry point that would stream, for the error message
+            enable_serialized: The caller's opt-in; True records it for
+                `send_frame()` and returns
+
+        Raises:
+            LifxUnsupportedCommandError: If the device is serialized and
+                neither this call nor an earlier one opted in
+        """
+        if enable_serialized:
+            self._serialized_opt_in = True
+            return
+        if (
+            self._serialized_opt_in
+            or device_gate.serialized(self._serial_hex) is not True
+        ):
+            return
+        raise LifxUnsupportedCommandError(
+            f"{caller} would stream animation frames to {self._serial_hex}, "
+            "whose host firmware 1.x reboots it when packets overlap, and "
+            "frames bypass the queue that keeps its requests apart. Pass "
+            "enable_serialized=True to stream to it anyway"
+        )
 
     def _writer(self, *, duration_ms: int = 0) -> AnimatorWriter:
         """Borrow this Animator to draw on the device's own canvas.
@@ -774,8 +862,12 @@ class Animator:
             LifxNetworkError: If the destination is invalid or the UDP socket
                 cannot be created, or a frame datagram cannot be sent.
             RuntimeError: If the Animator has not been prepared yet.
+            LifxUnsupportedCommandError: If the device is serialized (host
+                firmware 1.x) and no `prepare(enable_serialized=True)` or
+                `for_light(enable_serialized=True)` opted in.
         """
         geometry = self._require_geometry()
+        self._refuse_serialized("Animator.send_frame()", False)
         return self._send(geometry.framebuffer, hsbk, self._duration_ms)
 
     def _send(

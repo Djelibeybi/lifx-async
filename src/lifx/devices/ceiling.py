@@ -265,6 +265,7 @@ class CeilingLight(ComponentMatrixLight):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
     ) -> None:
         """Initialize CeilingLight.
 
@@ -286,6 +287,10 @@ class CeilingLight(ComponentMatrixLight):
                 evidenced connectivity during state initialization
             fetch_ambient_light: Query the ambient light sensor during state
                 initialization
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
 
         Raises:
             LifxError: If device is not a supported Ceiling product
@@ -300,6 +305,7 @@ class CeilingLight(ComponentMatrixLight):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         self._state_file = state_file
 
@@ -403,6 +409,7 @@ class CeilingLight(ComponentMatrixLight):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
         state_file: str | None = None,
     ) -> CeilingLight:
         """Create CeilingLight from IP address.
@@ -420,6 +427,10 @@ class CeilingLight(ComponentMatrixLight):
                 evidenced connectivity during state initialization
             fetch_ambient_light: Query the ambient light sensor during state
                 initialization
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
             state_file: Optional path to JSON file for state persistence
 
         Returns:
@@ -442,6 +453,7 @@ class CeilingLight(ComponentMatrixLight):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         device._state_file = state_file
         return device

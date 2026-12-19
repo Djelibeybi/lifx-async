@@ -260,6 +260,7 @@ class MirrorLight(ComponentMatrixLight):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
         ring_origin: RingOrigin | int = "top",
     ) -> None:
         """Initialize MirrorLight.
@@ -282,6 +283,10 @@ class MirrorLight(ComponentMatrixLight):
                 evidenced connectivity during state initialization
             fetch_ambient_light: Query the ambient light sensor during state
                 initialization
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
             ring_origin: Where software effects start on each ring: "top",
                 "bottom", "left" or "right", or a front zone number from 0 to 24.
                 See the ``ring_origin`` property.
@@ -300,6 +305,7 @@ class MirrorLight(ComponentMatrixLight):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         self._state_file = state_file
         self._ring_origin: RingOrigin | int = ring_origin
@@ -429,6 +435,7 @@ class MirrorLight(ComponentMatrixLight):
         fetch_thread_info: bool = False,
         fetch_radio_info: bool = False,
         fetch_ambient_light: bool = False,
+        serialized: bool | None = None,
         state_file: str | None = None,
     ) -> MirrorLight:
         """Create MirrorLight from IP address.
@@ -446,6 +453,10 @@ class MirrorLight(ComponentMatrixLight):
                 evidenced connectivity during state initialization
             fetch_ambient_light: Query the ambient light sensor during state
                 initialization
+            serialized: Whether the device takes one request at a time (host
+                firmware major version 1). Leave as None to learn it from the
+                device; a known value skips the firmware probe before setup. See
+                :attr:`Device.serialized`.
             state_file: Optional path to JSON file for state persistence
 
         Returns:
@@ -468,6 +479,7 @@ class MirrorLight(ComponentMatrixLight):
             fetch_thread_info=fetch_thread_info,
             fetch_radio_info=fetch_radio_info,
             fetch_ambient_light=fetch_ambient_light,
+            serialized=serialized,
         )
         device._state_file = state_file
         return device
