@@ -424,6 +424,59 @@ class TestKeys:
         second.release()
         assert serial_gate._holders == 0
 
+    async def test_a_request_in_its_gap_waits_for_one_in_flight_after_a_merge(
+        self, short_gap: float
+    ) -> None:
+        address_gate = device_gate.gate_for(None, ADDRESS)
+        serial_gate = device_gate.gate_for(SERIAL, None)
+        device_gate.observe_host_firmware(None, ADDRESS, 1)
+        device_gate.observe_host_firmware(SERIAL, None, 1)
+        first = await address_gate.acquire(_deadline())
+        assert first is not None
+        first.release()
+        # Owns the address gate, sleeping out the gap after ``first``.
+        sleeper = asyncio.ensure_future(address_gate.acquire(_deadline()))
+        await asyncio.sleep(0)
+        on_serial = await serial_gate.acquire(_deadline())
+        assert on_serial is not None
+
+        device_gate.learn_serial(ADDRESS, SERIAL)
+        # Well past the end of the address gate's gap.
+        await asyncio.sleep(short_gap * 3)
+        assert not sleeper.done()
+
+        on_serial.release()
+        released_at = time.monotonic()
+        lease = await asyncio.wait_for(sleeper, timeout=1.0)
+        assert lease is not None
+        assert time.monotonic() - released_at >= short_gap * 0.9
+        lease.release()
+        assert serial_gate._holders == 0
+
+    async def test_two_requests_in_their_gaps_go_one_at_a_time_after_a_merge(
+        self, short_gap: float
+    ) -> None:
+        address_gate = device_gate.gate_for(None, ADDRESS)
+        serial_gate = device_gate.gate_for(SERIAL, None)
+        device_gate.observe_host_firmware(None, ADDRESS, 1)
+        device_gate.observe_host_firmware(SERIAL, None, 1)
+        for gate in (address_gate, serial_gate):
+            lease = await gate.acquire(_deadline())
+            assert lease is not None
+            lease.release()
+        recorder = _Recorder()
+        tasks = await _spawn_in_order(
+            recorder.request("by_address", address_gate, hold=0.05),
+            recorder.request("by_serial", serial_gate, hold=0.05),
+        )
+
+        device_gate.learn_serial(ADDRESS, SERIAL)
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+
+        assert recorder.most_active == 1
+        assert sorted(recorder.order) == ["by_address", "by_serial"]
+        assert serial_gate._holders == 0
+
     async def test_a_waiter_that_gives_up_after_a_merge_leaves_the_queue(
         self, no_gap: None
     ) -> None:

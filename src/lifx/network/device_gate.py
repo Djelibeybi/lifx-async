@@ -168,6 +168,7 @@ class DeviceGate:
                 The request must not be sent.
         """
         loop = asyncio.get_running_loop()
+        waiter: _Waiter | None
         with _LOCK:
             gate = self._live()
             if not gate._gating():
@@ -179,47 +180,65 @@ class DeviceGate:
                 waiter = _Waiter(loop.create_future())
                 gate._waiters.append(waiter)
 
-        if waiter is not None:
-            try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError
-                await asyncio.wait_for(waiter.future, remaining)
-            except BaseException:
-                with _LOCK:
-                    # A merge may have moved the waiter to another gate.
-                    gate = self._live()
-                    if waiter.state == _OWNER:
-                        # Handed the gate just as it gave up: pass it on.
-                        gate._release_locked(sent=False)
-                    elif waiter.state == _WAITING:
-                        gate._waiters.remove(waiter)
-                    waiter.state = _GONE
-                raise
-            if waiter.state == _PASS:
-                return None
-
-        # This request owns the gate. Keep the gap after the previous one,
-        # and never send once the deadline has passed: the loop may resume
-        # this request well after the sleep it asked for.
         while True:
+            if waiter is not None:
+                await self._wait_for_turn(waiter, deadline)
+                if waiter.state == _PASS:
+                    return None
+                waiter = None
+
+            # This request owns the gate. Keep the gap after the previous one,
+            # and never send once the deadline has passed: the loop may resume
+            # this request well after the sleep it asked for.
             with _LOCK:
-                next_start = self._live()._next_start
-            now = time.monotonic()
-            if now >= deadline:
-                self._release(sent=False)
-                raise TimeoutError
-            delay = next_start - now
-            if delay <= 0:
-                return Lease(self)
-            if now + delay >= deadline:
-                self._release(sent=False)
-                raise TimeoutError
+                gate = self._live()
+                now = time.monotonic()
+                if now >= deadline:
+                    gate._release_locked(sent=False)
+                    raise TimeoutError
+                if gate._holders > 1:
+                    # A merge has joined this gate to another that also has
+                    # a request holding it. Wait behind that one, at the
+                    # front of the queue, so only one is ever sent.
+                    gate._holders -= 1
+                    waiter = _Waiter(loop.create_future())
+                    gate._waiters.appendleft(waiter)
+                    continue
+                delay = gate._next_start - now
+                if delay <= 0:
+                    return Lease(self)
+                if now + delay >= deadline:
+                    gate._release_locked(sent=False)
+                    raise TimeoutError
             try:
                 await asyncio.sleep(delay)
             except BaseException:
                 self._release(sent=False)
                 raise
+
+    async def _wait_for_turn(self, waiter: _Waiter, deadline: float) -> None:
+        """Wait until a queued request is handed the gate or let pass.
+
+        Raises:
+            TimeoutError: If the deadline passes first. The waiter leaves the
+                queue, or passes the gate on if it was handed it meanwhile.
+        """
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            await asyncio.wait_for(waiter.future, remaining)
+        except BaseException:
+            with _LOCK:
+                # A merge may have moved the waiter to another gate.
+                gate = self._live()
+                if waiter.state == _OWNER:
+                    # Handed the gate just as it gave up: pass it on.
+                    gate._release_locked(sent=False)
+                elif waiter.state == _WAITING:
+                    gate._waiters.remove(waiter)
+                waiter.state = _GONE
+            raise
 
     def _release(self, *, sent: bool) -> None:
         with _LOCK:
