@@ -368,6 +368,26 @@ class TestHSBKThemeMethods:
         # The result should be different from the original
         assert abs(result.hue - red.hue) == 90
 
+    @pytest.mark.parametrize(
+        ("hue", "other_hue", "expected"),
+        [
+            # 338 + 90 = 428 is past 360, so it wraps to 68
+            (338, 202, 68),
+            # 30 - 90 = -60 is below 0, so it wraps to 300
+            (30, 200, 300),
+        ],
+    )
+    def test_limit_distance_to_wraps_hue_into_range(
+        self, hue: float, other_hue: float, expected: float
+    ) -> None:
+        """Test limit_distance_to wraps an adjusted hue back into 0-360."""
+        color = HSBK(hue=hue, saturation=1.0, brightness=1.0, kelvin=3500)
+        other = HSBK(hue=other_hue, saturation=1.0, brightness=1.0, kelvin=3500)
+
+        result = color.limit_distance_to(other)
+
+        assert result.hue == pytest.approx(expected)
+
     def test_average_single_color(self) -> None:
         """Test averaging a single color."""
         color = HSBK(hue=180, saturation=0.5, brightness=0.75, kelvin=3500)
