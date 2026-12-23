@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from lifx.color import Colors
+import pytest
+
+from lifx.color import HSBK, Colors
 from lifx.theme.generators import (
     MatrixGenerator,
     MultiZoneGenerator,
@@ -96,6 +98,17 @@ class TestMultiZoneGenerator:
         assert len(colors) == 4
         # Should have intermediate colors due to blending
         # First color should be red-ish, last should be blue-ish
+
+    def test_blending_wraps_hue_past_360(self) -> None:
+        """Test blending toward a hue above 270 across the top of the wheel."""
+        gen = MultiZoneGenerator()
+        yellow = HSBK(hue=50, saturation=1.0, brightness=1.0, kelvin=3500)
+        magenta = HSBK(hue=300, saturation=1.0, brightness=1.0, kelvin=3500)
+
+        gen.apply_to_range(yellow, magenta, 2)
+
+        # Magenta moves 90 degrees to hue 30 before it is averaged with yellow
+        assert [color.hue for color in gen._colors] == pytest.approx([50, 40])
 
 
 class TestMatrixGenerator:

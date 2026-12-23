@@ -364,9 +364,28 @@ class TestHSBKThemeMethods:
         blue = HSBK(hue=240, saturation=1.0, brightness=1.0, kelvin=3500)
 
         result = red.limit_distance_to(blue)
-        # Hue should be adjusted when difference is > 90 degrees
-        # The result should be different from the original
-        assert abs(result.hue - red.hue) == 90
+        # Red moves 90 degrees toward blue, down through 0 to 280
+        assert result.hue == pytest.approx(280)
+
+    @pytest.mark.parametrize(
+        ("hue", "other_hue", "expected"),
+        [
+            pytest.param(300, 50, 30, id="past-360"),
+            pytest.param(270.5, 20, 0.5, id="just-past-360"),
+            pytest.param(270, 20, 0, id="exactly-360"),
+            pytest.param(300, 180, 210, id="no-wrap"),
+            pytest.param(30, 280, 300, id="below-0"),
+            pytest.param(0, 180, 270, id="opposite"),
+        ],
+    )
+    def test_limit_distance_to_moves_toward_target(
+        self, hue: float, other_hue: float, expected: float
+    ) -> None:
+        """Test limit_distance_to moves toward the target and stays on the wheel."""
+        color = HSBK(hue=hue, saturation=1.0, brightness=1.0, kelvin=3500)
+        other = HSBK(hue=other_hue, saturation=1.0, brightness=1.0, kelvin=3500)
+
+        assert color.limit_distance_to(other).hue == pytest.approx(expected)
 
     def test_average_single_color(self) -> None:
         """Test averaging a single color."""

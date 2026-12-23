@@ -737,16 +737,12 @@ class HSBK:
             # Result: hue is adjusted to be within 90 degrees of 240
             ```
         """
-        raw_dist = (
-            self.hue - other.hue if self.hue > other.hue else other.hue - self.hue
-        )
-        dist = 360 - raw_dist if raw_dist > 180 else raw_dist
-        if abs(dist) > 90:
-            h = self.hue + 90 if (other.hue + dist) % 360 == self.hue else self.hue - 90
-            h = h + 360 if h < 0 else h
-            return HSBK(h, self.saturation, self.brightness, self.kelvin)
-        else:
+        # Signed shortest way around the wheel from this hue to the other
+        diff = (other.hue - self.hue + 180) % 360 - 180
+        if abs(diff) <= 90:
             return self
+        h = (self.hue + math.copysign(90, diff)) % 360
+        return HSBK(h, self.saturation, self.brightness, self.kelvin)
 
     @classmethod
     def average(cls, colors: list[HSBK]) -> HSBK:
