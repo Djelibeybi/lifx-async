@@ -131,10 +131,17 @@ jobs:
     - name: Install dependencies
       run: uv sync --frozen
 
+    # Both generators look up the upstream commit through the GitHub API. The
+    # token avoids the unauthenticated limit of 60 requests an hour, which
+    # shared runner addresses can exhaust.
     - name: Regenerate protocol files
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: uv run python -m lifx.protocol.generator
 
     - name: Regenerate product registry
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: uv run python -m lifx.products.generator
 
     # Unlike the two above, this generator's input is the committed
