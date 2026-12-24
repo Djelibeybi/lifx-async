@@ -8,6 +8,7 @@ a new one looks like a new client and drops replies still owed to the last.
 from __future__ import annotations
 
 import asyncio
+import socket
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -17,7 +18,7 @@ from lifx.exceptions import LifxTimeoutError
 from lifx.network.connection import DeviceConnection
 from lifx.protocol.header import LifxHeader
 from lifx.protocol.packets import Device
-from tests.conftest import allow_parallel_requests
+from tests.conftest import HANG_GUARD_TIMEOUT, allow_parallel_requests
 
 _SERIAL = "d073d5001234"
 _STATE_POWER = b"\xff\xff"
@@ -164,7 +165,7 @@ class TestMessageIdentity:
 class TestSendPacketIdentity:
     """send_packet() fills in whatever the caller leaves out."""
 
-    @pytest.mark.parametrize("given", [{}, {"source": 77}, {"sequence": 9}])
+    @pytest.mark.parametrize("given", [{}, {"source": 77}])
     async def test_missing_identity_comes_from_the_connection(
         self, given: dict[str, int]
     ) -> None:
@@ -180,6 +181,61 @@ class TestSendPacketIdentity:
 
         headers = [LifxHeader.unpack(call.args[0][:36]) for call in send.call_args_list]
         source = given.get("source", conn._source)
-        sequences = [given["sequence"]] * 2 if "sequence" in given else [0, 1]
         assert [header.source for header in headers] == [source, source]
-        assert [header.sequence for header in headers] == sequences
+        assert [header.sequence for header in headers] == [0, 1]
+
+    async def test_chosen_sequence_cannot_answer_a_waiting_request(self) -> None:
+        """A raw send reusing a waiting request's sequence keeps its reply out
+        of that request, even when the raw reply arrives first."""
+        loop = asyncio.get_running_loop()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as device:
+            device.bind(("127.0.0.1", 0))
+            device.setblocking(False)
+            conn = DeviceConnection(
+                serial=_SERIAL, ip="127.0.0.1", port=device.getsockname()[1]
+            )
+
+            async def receive(pkt_type: int) -> tuple[LifxHeader, Any]:
+                """Next message of a type, passing over any retransmits."""
+                while True:
+                    data, sender = await loop.sock_recvfrom(device, 2048)
+                    header = LifxHeader.unpack(data[:36])
+                    if header.pkt_type == pkt_type:
+                        return header, sender
+
+            async def answer(
+                asked: LifxHeader, sender: Any, pkt_type: int, payload: bytes
+            ) -> None:
+                header = LifxHeader.create(
+                    pkt_type=pkt_type,
+                    source=asked.source,
+                    target=asked.target,
+                    sequence=asked.sequence,
+                    payload_size=len(payload),
+                )
+                await loop.sock_sendto(device, header.pack() + payload, sender)
+
+            await conn.open()
+            try:
+                async with asyncio.timeout(HANG_GUARD_TIMEOUT):
+                    request = asyncio.create_task(conn.request(Device.GetPower()))
+                    power, sender = await receive(Device.GetPower.PKT_TYPE)
+                    await conn.send_packet(
+                        Device.GetLabel(), sequence=power.sequence, res_required=True
+                    )
+                    label, _ = await receive(Device.GetLabel.PKT_TYPE)
+                    await answer(
+                        label,
+                        sender,
+                        Device.StateLabel.PKT_TYPE,
+                        b"raw".ljust(32, b"\0"),
+                    )
+                    await answer(
+                        power, sender, Device.StatePower.PKT_TYPE, _STATE_POWER
+                    )
+                    reply = await request
+            finally:
+                await conn.close()
+
+        assert label.sequence == power.sequence
+        assert isinstance(reply, Device.StatePower)

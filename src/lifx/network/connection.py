@@ -778,7 +778,8 @@ class DeviceConnection:
 
         Args:
             packet: Packet dataclass instance
-            source: Client source identifier (default: the connection's own)
+            source: Client source identifier (default: the connection's own,
+                or a new one if only ``sequence`` is given)
             sequence: Sequence number (default: the connection's next)
             ack_required: Request acknowledgement
             res_required: Request response
@@ -799,10 +800,13 @@ class DeviceConnection:
             ):
                 raise LifxConnectionError("Connection not open")
 
-        if source is None or sequence is None:
-            own_source, own_sequence = self._allocate_message_id()
+        if sequence is None:
+            own_source, sequence = self._allocate_message_id()
             source = own_source if source is None else source
-            sequence = own_sequence if sequence is None else sequence
+        elif source is None:
+            # A sequence the caller chose may belong to a request in flight,
+            # now or later, so it must not share the connection's source.
+            source = allocate_source()
 
         message = create_message(
             packet=packet,
