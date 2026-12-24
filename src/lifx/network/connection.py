@@ -1384,9 +1384,9 @@ class DeviceConnection:
                         f"{header.source}, sequence {header.sequence}"
                     )
 
-                # The sequence wraps, so a very late reply can carry a number
-                # that has since been given to this request. Pass over a type
-                # that cannot answer it and keep waiting for one that can.
+                # Sequences are reused, so a late reply can carry one that now
+                # belongs to this request. Pass over a type that cannot answer
+                # it and keep waiting for one that can.
                 if header.pkt_type not in reply_types:
                     _LOGGER.debug(
                         {
