@@ -91,6 +91,7 @@ _STATE_HOST_FIRMWARE_PKT_TYPE: int = Device.StateHostFirmware.PKT_TYPE
 # def-time default) inside the helper so tests can patch it for fast
 # idle-exit coverage.
 _STREAM_IDLE_TIMEOUT: float = 2.0
+_SEQUENCE_COUNT: int = 256  # Values in the header's uint8 sequence field
 _RECEIVER_SHUTDOWN_TIMEOUT: float = (
     2.0  # How long to wait for the receiver to shutdown gracefully
 )
@@ -122,6 +123,19 @@ def _current_request_observer() -> _RequestObserver | None:
     return cast(
         "_RequestObserver | None",
         getattr(task, _REQUEST_OBSERVER_TASK_ATTRIBUTE, None),
+    )
+
+
+def _reply_types(request: Any, ack_required: bool) -> frozenset[int]:
+    """Return the packet types that can answer a request.
+
+    A device that does not support the request answers ``StateUnhandled``
+    whatever was asked.
+    """
+    if ack_required:
+        return frozenset({Device.Acknowledgement.PKT_TYPE, _STATE_UNHANDLED_PKT_TYPE})
+    return frozenset(
+        {request.STATE_TYPE, *request._other_reply_types, _STATE_UNHANDLED_PKT_TYPE}
     )
 
 
@@ -275,6 +289,13 @@ class DeviceConnection:
 
         # Device-reported transport, learned from correlated responses
         self._thread_connection: bool | None = None
+
+        # Identity of the messages this connection sends: one source for its
+        # whole life, and a sequence that counts up with every message. A
+        # client that changes its source looks like a new client, and early
+        # firmware drops the replies it still owes the previous one.
+        self._source = allocate_source()
+        self._next_sequence = 0
 
         # Background receiver task infrastructure
         # Key: (source, sequence, serial) → Queue of (header, payload) tuples
@@ -736,11 +757,33 @@ class DeviceConnection:
         if not self._is_open:
             await self.open()
 
+    def _allocate_message_id(self) -> tuple[int, int]:
+        """Return the source and sequence for the next message.
+
+        The sequence is a uint8, so it wraps, skipping any number a request
+        is still waiting on. If all 256 are waiting, the connection moves to
+        a new source rather than let two requests share a reply; those
+        already in flight keep the source they were sent with.
+
+        Returns:
+            Tuple of (source, sequence), unused by any request in flight
+        """
+        for _ in range(_SEQUENCE_COUNT):
+            sequence = self._next_sequence
+            self._next_sequence = (sequence + 1) % _SEQUENCE_COUNT
+            key = (self._source, sequence, self._serial)
+            if key not in self._pending_requests:
+                return self._source, sequence
+
+        self._source = allocate_source()
+        self._next_sequence = 1
+        return self._source, 0
+
     async def send_packet(
         self,
         packet: Any,
         source: int | None = None,
-        sequence: int = 0,
+        sequence: int | None = None,
         ack_required: bool = False,
         res_required: bool = False,
     ) -> None:
@@ -748,8 +791,9 @@ class DeviceConnection:
 
         Args:
             packet: Packet dataclass instance
-            source: Client source identifier (optional, allocated if None)
-            sequence: Sequence number (default: 0)
+            source: Client source identifier (default: the connection's own,
+                or a new one if only ``sequence`` is given)
+            sequence: Sequence number (default: the connection's next)
             ack_required: Request acknowledgement
             res_required: Request response
 
@@ -769,8 +813,12 @@ class DeviceConnection:
             ):
                 raise LifxConnectionError("Connection not open")
 
-        # Allocate source if not provided
-        if source is None:
+        if sequence is None:
+            own_source, sequence = self._allocate_message_id()
+            source = own_source if source is None else source
+        elif source is None:
+            # A sequence the caller chose may belong to a request in flight,
+            # now or later, so it must not share the connection's source.
             source = allocate_source()
 
         message = create_message(
@@ -1058,10 +1106,10 @@ class DeviceConnection:
         """Shared wall-deadline retransmit-while-listening engine.
 
         Both request paths (GET-style multi-response streaming and
-        SET-style single-ACK) delegate here. Owns source allocation, the
-        shared response queue, the escalating retransmit schedule, the
-        single monotonic wall deadline, correlation-key lifecycle, and
-        response validation. The two thin wrappers
+        SET-style single-ACK) delegate here. Owns the shared response queue,
+        the escalating retransmit schedule, the single monotonic wall
+        deadline, correlation-key lifecycle, and response validation. The two
+        thin wrappers
         (``_request_stream_impl``/``_request_ack_stream_impl``) only add
         their distinct semantics (multi-response idle streaming vs single
         ACK + StateUnhandled handling).
@@ -1086,9 +1134,9 @@ class DeviceConnection:
         retransmit cap is reached the request keeps listening until the
         deadline rather than failing early.
 
-        Correlation contract: one source per logical request, a fresh
-        sequence per transmission, all transmissions share ONE response
-        queue and are tracked in ``correlation_keys`` so a reply to any
+        Correlation contract: the connection's source, a fresh sequence per
+        transmission (``_allocate_message_id``), all transmissions share ONE
+        response queue and are tracked in ``correlation_keys`` so a reply to any
         issued sequence completes the request. All keys are popped
         together in ``finally``; late replies that arrive after cleanup
         fail the ``_pending_requests`` lookup in ``_background_receiver``
@@ -1137,8 +1185,7 @@ class DeviceConnection:
         if max_retries is None:
             max_retries = self.max_retries
 
-        # Allocate ONE source for this logical request
-        request_source = allocate_source()
+        reply_types = _reply_types(request, ack_required)
 
         # Create ONE shared queue for ALL transmissions of this request.
         # Responses from any transmission can satisfy the request (D3-04).
@@ -1146,8 +1193,9 @@ class DeviceConnection:
             asyncio.Queue(maxsize=100)
         )
 
-        # Track all correlation keys for cleanup
-        correlation_keys: list[tuple[int, int, str]] = []
+        # Every key this request is registered under, for validation and
+        # cleanup
+        correlation_keys: set[tuple[int, int, str]] = set()
 
         # Photons-shaped retransmit schedule. Read the module attribute at
         # runtime (not a def-time default) so tests can patch
@@ -1186,26 +1234,27 @@ class DeviceConnection:
             observer("logical_start", None, logical_start_ns, None)
 
         try:
-            # Transmission #0 (sequence 0), key registered BEFORE send so a
-            # response cannot arrive before its key exists.
+            # First transmission, key registered BEFORE send so a response
+            # cannot arrive before its key exists.
             ensure_current_session()
-            key = (request_source, 0, self._serial)
+            source, sequence = self._allocate_message_id()
+            key = (source, sequence, self._serial)
             self._pending_requests[key] = response_queue
-            correlation_keys.append(key)
+            correlation_keys.add(key)
             try:
                 await self.send_packet(
                     request,
-                    source=request_source,
-                    sequence=0,
+                    source=source,
+                    sequence=sequence,
                     ack_required=ack_required,
                     res_required=res_required,
                 )
             except Exception:
                 if observer is not None:
-                    observer("send_error", 0, time.monotonic_ns(), None)
+                    observer("send_error", sequence, time.monotonic_ns(), None)
                 raise
             if observer is not None:
-                observer("sent", 0, time.monotonic_ns(), None)
+                observer("sent", sequence, time.monotonic_ns(), None)
             ensure_current_session()
             tx_count = 1
             next_tx_at: float | None = (
@@ -1247,19 +1296,14 @@ class DeviceConnection:
                 # whole multi-response set.
                 if next_tx_at is not None and not has_yielded and now >= next_tx_at:
                     ensure_current_session()
-                    # Fresh sequence per retransmit, wrapping within the
-                    # header's uint8. After a wrap the key is already
-                    # registered against the same queue, so it is not
-                    # tracked twice
-                    sequence = tx_count % 256
-                    key = (request_source, sequence, self._serial)
+                    source, sequence = self._allocate_message_id()
+                    key = (source, sequence, self._serial)
                     self._pending_requests[key] = response_queue  # SAME queue
-                    if tx_count < 256:
-                        correlation_keys.append(key)
+                    correlation_keys.add(key)
                     try:
                         await self.send_packet(
                             request,
-                            source=request_source,
+                            source=source,
                             sequence=sequence,
                             ack_required=ack_required,
                             res_required=res_required,
@@ -1331,22 +1375,30 @@ class DeviceConnection:
                             f"expected {self.serial}, got {response_serial}"
                         )
 
-                # Validate source matches (sequence can be from any
-                # transmission)
-                if header.source != request_source:
+                # Validate source and sequence are from one of our
+                # transmissions (any of them)
+                reply_key = (header.source, header.sequence, self._serial)
+                if reply_key not in correlation_keys:
                     raise LifxProtocolError(
-                        f"Response source mismatch: "
-                        f"expected {request_source}, got {header.source}"
+                        f"Response does not match this request: got source "
+                        f"{header.source}, sequence {header.sequence}"
                     )
 
-                # Validate sequence is from one of our registered
-                # transmissions
-                if header.sequence >= len(correlation_keys):
-                    max_expected = len(correlation_keys) - 1
-                    raise LifxProtocolError(
-                        f"Response sequence out of range: "
-                        f"got {header.sequence}, max expected {max_expected}"
+                # Sequences are reused, so a late reply can carry one that now
+                # belongs to this request. Pass over a type that cannot answer
+                # it and keep waiting for one that can.
+                if header.pkt_type not in reply_types:
+                    _LOGGER.debug(
+                        {
+                            "class": "DeviceConnection",
+                            "method": "_transmit_and_listen",
+                            "action": "unexpected_reply_type",
+                            "request": type(request).__name__,
+                            "pkt_type": header.pkt_type,
+                            "serial": self.serial,
+                        }
                     )
+                    continue
 
                 # Record the device's own transport report. Taken here,
                 # after correlation validation, so only a response this
@@ -1703,6 +1755,10 @@ class DeviceConnection:
                     async for header, payload in self._request_stream_impl(
                         packet, timeout=timeout
                     ):
+                        if header.pkt_type == _STATE_UNHANDLED_PKT_TYPE:
+                            raise LifxUnsupportedCommandError(
+                                "Device does not support EchoRequest"
+                            )
                         response_packet = Device.EchoResponse.unpack(payload)
 
                         # Log the request/reply cycle

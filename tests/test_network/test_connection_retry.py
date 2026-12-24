@@ -351,17 +351,22 @@ class TestRetransmitSchedule:
         """More than 256 transmissions in one request wrap the sequence
         number rather than overflowing the header's uint8 field.
 
+        The request still listens on its first 256 sequences, so the wrapped
+        ones go out under a new source.
+
         A zero gap and a send count, not a short gap and a wall-clock budget,
         decide how many transmissions happen: Windows timers are too coarse
         to fit 256 millisecond gaps into any reasonable timeout."""
         conn = DeviceConnection(serial=_OFFLINE_SERIAL, ip=_OFFLINE_IP, timeout=30.0)
         sequences: list[int] = []
+        sources: list[int] = []
 
         class _EnoughSendsError(Exception):
             pass
 
         async def _record(*args: Any, **kwargs: Any) -> None:
             sequences.append(kwargs["sequence"])
+            sources.append(kwargs["source"])
             if len(sequences) == 300:
                 raise _EnoughSendsError
 
@@ -377,6 +382,8 @@ class TestRetransmitSchedule:
             await conn.close()
         assert sequences[:256] == list(range(256))
         assert sequences[256:] == list(range(44))
+        assert len(set(sources[:256])) == len(set(sources[256:])) == 1
+        assert sources[0] != sources[256]
 
     async def test_direct_impl_call_explicit_max_retries_zero(self) -> None:
         """Direct ``_request_stream_impl`` call with ``max_retries=0``:

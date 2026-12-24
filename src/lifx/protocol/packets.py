@@ -961,6 +961,7 @@ class MultiZone(Packet):
 
         PKT_TYPE: ClassVar[int] = 502
         STATE_TYPE: ClassVar[int] = 506
+        _other_reply_types: ClassVar[tuple[int, ...]] = (503,)
         _fields: ClassVar[list[dict[str, Any]]] = [
             {"name": "StartIndex", "type": "uint8", "size_bytes": 1},
             {"name": "EndIndex", "type": "uint8", "size_bytes": 1},

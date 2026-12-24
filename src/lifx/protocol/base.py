@@ -125,6 +125,8 @@ class Packet:
     """
 
     PKT_TYPE: ClassVar[int]
+    # Packet types that answer this request besides STATE_TYPE
+    _other_reply_types: ClassVar[tuple[int, ...]] = ()
     _fields: ClassVar[list[dict[str, Any]]]
     _field_info: ClassVar[list[tuple[str, str, int]] | None] = None
 

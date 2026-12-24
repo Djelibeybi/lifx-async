@@ -401,6 +401,8 @@ class TestGeneratedResponseTypes:
         response_types = _response_types(packet_class)
         assert response_types
         assert response_types[0].PKT_TYPE == packet_class.STATE_TYPE
+        others = tuple(response.PKT_TYPE for response in response_types[1:])
+        assert others == packet_class._other_reply_types
 
     @pytest.mark.parametrize(
         "packet_class",
