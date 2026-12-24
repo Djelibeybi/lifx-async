@@ -224,7 +224,7 @@ wheels = [
 
 [[package]]
 name = "lifx-async"
-version = "8.1.7"
+version = "8.1.8"
 source = { editable = "." }
 
 [package.dev-dependencies]
