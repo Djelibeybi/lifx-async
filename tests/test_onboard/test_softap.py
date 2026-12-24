@@ -395,8 +395,11 @@ class TestTlsContexts:
 
         SoftApConnection()
 
-        context = softap._build_ssl_context(False)
-        assert not context.options & softap._OP_LEGACY_SERVER_CONNECT
+        # OpenSSL 1.1.1 sets the option by default, so compare with the host's
+        # own default rather than requiring it to be clear.
+        option = softap._OP_LEGACY_SERVER_CONNECT
+        host_default = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).options & option
+        assert softap._build_ssl_context(False).options & option == host_default
 
 
 class TestLegacyHandshake:
