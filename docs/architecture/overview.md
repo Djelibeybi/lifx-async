@@ -408,7 +408,8 @@ await conn.close()
 - A background receiver task continuously reads from the UDP socket
 - Each request registers a per-request `asyncio.Queue` keyed by `(source, sequence, serial)`
 - The receiver routes incoming packets to the matching queue
-- Sequence numbers (0-255, uint8) are atomically allocated for response correlation
+- Each connection keeps one source ID and gives every message, retransmits included, the next
+  sequence number (0-255, uint8, wrapping past any still awaiting a reply)
 - Different devices have different connections, so multi-device operations run in parallel
 - Single UDP socket per connection
 

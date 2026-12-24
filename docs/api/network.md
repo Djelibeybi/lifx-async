@@ -145,10 +145,11 @@ async def main():
 
 ### Response Handling
 
-- Responses matched by sequence number
+- Responses matched by source, sequence number and serial. A connection keeps one source ID and
+  numbers every message it sends
 - Async generator-based streaming for efficient multi-response protocols
 - Immediate exit for single-response requests (no wasted timeout)
-- Retry logic with exponential backoff and jitter
+- Unanswered requests are resent at widening intervals until the timeout
 
 ### Rate Limiting
 
