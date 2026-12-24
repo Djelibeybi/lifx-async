@@ -53,6 +53,9 @@ SOFTAP_PORT = 56700
 #: The only cipher suite legacy firmware offers, at the security level that
 #: still admits it.
 _LEGACY_CIPHERS = "AES256-SHA:@SECLEVEL=0"
+#: OpenSSL's ``SSL_OP_LEGACY_SERVER_CONNECT``, which the ``ssl`` module only
+#: names from Python 3.12.
+_OP_LEGACY_SERVER_CONNECT = ssl.Options(0x4)
 
 
 class SoftApClient(Protocol):
@@ -108,7 +111,7 @@ def _build_ssl_context(legacy_tls: bool) -> ssl.SSLContext:
     Every device presents its own self-signed certificate, so hostname
     checking and verification are off. The default context requires TLS 1.2
     or later; the legacy context pins TLS 1.0 with ``AES256-SHA`` at
-    security level 0.
+    security level 0 and accepts a server without secure renegotiation.
 
     Raises:
         LegacyTlsUnavailableError: If this host's OpenSSL refuses the legacy
@@ -129,6 +132,9 @@ def _build_ssl_context(legacy_tls: bool) -> ssl.SSLContext:
             context.minimum_version = ssl.TLSVersion.TLSv1
             context.maximum_version = ssl.TLSVersion.TLSv1
         context.set_ciphers(_LEGACY_CIPHERS)
+        # The oldest firmware predates secure renegotiation (RFC 5746), and
+        # OpenSSL 3 aborts the handshake with such a server by default.
+        context.options |= _OP_LEGACY_SERVER_CONNECT
     except (ssl.SSLError, ValueError) as error:
         raise LegacyTlsUnavailableError(
             f"{ssl.OPENSSL_VERSION} refuses TLS 1.0 with {_LEGACY_CIPHERS}: {error}"

@@ -329,6 +329,30 @@ class TestTlsContexts:
         assert context.maximum_version is ssl.TLSVersion.TLSv1
         assert "AES256-SHA" in {cipher["name"] for cipher in context.get_ciphers()}
 
+    def test_legacy_context_accepts_servers_without_secure_renegotiation(self) -> None:
+        """The oldest firmware omits RFC 5746, which OpenSSL 3 refuses by default.
+
+        The fake access point cannot reproduce that, because its own OpenSSL
+        always offers secure renegotiation, so the option is asserted directly.
+        """
+        try:
+            context = softap._build_ssl_context(True)
+        except LegacyTlsUnavailableError as error:
+            pytest.skip(
+                f"OpenSSL {ssl.OPENSSL_VERSION} refuses TLS 1.0 at SECLEVEL 0: {error}"
+            )
+
+        assert context.options & softap._OP_LEGACY_SERVER_CONNECT
+
+    @pytest.mark.skipif(
+        not hasattr(ssl, "OP_LEGACY_SERVER_CONNECT"),
+        reason="ssl.OP_LEGACY_SERVER_CONNECT was added in Python 3.12",
+    )
+    def test_legacy_server_connect_matches_the_standard_library(self) -> None:
+        assert softap._OP_LEGACY_SERVER_CONNECT == getattr(
+            ssl, "OP_LEGACY_SERVER_CONNECT"
+        )
+
     def test_legacy_context_is_unavailable_when_openssl_refuses(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -370,6 +394,9 @@ class TestTlsContexts:
         monkeypatch.setattr(ssl.SSLContext, "set_ciphers", refuse)
 
         SoftApConnection()
+
+        context = softap._build_ssl_context(False)
+        assert not context.options & softap._OP_LEGACY_SERVER_CONNECT
 
 
 class TestLegacyHandshake:
