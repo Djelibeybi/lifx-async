@@ -239,6 +239,7 @@ class TestSendPacketIdentity:
                 await conn.close()
 
         assert label.sequence == power.sequence
+        assert label.source != power.source
         assert isinstance(reply, Device.StatePower)
 
 
