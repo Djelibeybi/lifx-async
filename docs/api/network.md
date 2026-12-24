@@ -147,6 +147,7 @@ async def main():
 
 - Responses matched by source, sequence number and serial. A connection keeps one source ID and
   numbers every message it sends
+- A reply whose type cannot answer the request is ignored
 - Async generator-based streaming for efficient multi-response protocols
 - Immediate exit for single-response requests (no wasted timeout)
 - Unanswered requests are resent at widening intervals until the timeout

@@ -14,14 +14,15 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from lifx.exceptions import LifxTimeoutError
+from lifx.exceptions import LifxTimeoutError, LifxUnsupportedCommandError
 from lifx.network.connection import DeviceConnection
 from lifx.protocol.header import LifxHeader
-from lifx.protocol.packets import Device
+from lifx.protocol.packets import Device, MultiZone
 from tests.conftest import HANG_GUARD_TIMEOUT, allow_parallel_requests
 
 _SERIAL = "d073d5001234"
 _STATE_POWER = b"\xff\xff"
+_ACKNOWLEDGEMENT = 45
 
 
 def _connection(**kwargs: Any) -> DeviceConnection:
@@ -239,3 +240,99 @@ class TestSendPacketIdentity:
 
         assert label.sequence == power.sequence
         assert isinstance(reply, Device.StatePower)
+
+
+class TestReplyType:
+    """A reply only counts if its type can answer the request."""
+
+    async def _ask(
+        self,
+        packet: Any,
+        replies: list[tuple[int, bytes]],
+        timeout: float = HANG_GUARD_TIMEOUT,
+    ) -> Any:
+        """Send ``packet`` and answer its first message with each reply."""
+        conn = _connection(max_retries=0)
+        await conn.open()
+
+        async def send(message: bytes, _address: Any) -> None:
+            asked = LifxHeader.unpack(message[:36])
+            queue = conn._pending_requests[(asked.source, asked.sequence, _SERIAL)]
+            for pkt_type, payload in replies:
+                header = LifxHeader.create(
+                    pkt_type=pkt_type,
+                    source=asked.source,
+                    target=asked.target,
+                    sequence=asked.sequence,
+                    payload_size=len(payload),
+                )
+                queue.put_nowait((header, payload))
+
+        try:
+            assert conn._transport is not None
+            with patch.object(conn._transport, "send", send):
+                return await conn.request(packet, timeout=timeout)
+        finally:
+            await conn.close()
+
+    @pytest.mark.parametrize(
+        ("packet", "wrong", "right", "expected"),
+        [
+            (
+                Device.GetPower(),
+                (Device.StateLabel.PKT_TYPE, bytes(32)),
+                (Device.StatePower.PKT_TYPE, _STATE_POWER),
+                Device.StatePower(level=65535),
+            ),
+            (
+                Device.SetPower(level=0),
+                (Device.StatePower.PKT_TYPE, _STATE_POWER),
+                (_ACKNOWLEDGEMENT, b""),
+                True,
+            ),
+            (
+                Device.EchoRequest(payload=b"ping".ljust(64, b"\0")),
+                (Device.StatePower.PKT_TYPE, _STATE_POWER),
+                (Device.EchoResponse.PKT_TYPE, b"ping".ljust(64, b"\0")),
+                Device.EchoResponse(payload=b"ping".ljust(64, b"\0")),
+            ),
+        ],
+        ids=["get", "set", "echo"],
+    )
+    async def test_wrong_type_is_passed_over(
+        self,
+        packet: Any,
+        wrong: tuple[int, bytes],
+        right: tuple[int, bytes],
+        expected: Any,
+    ) -> None:
+        assert await self._ask(packet, [wrong, right]) == expected
+
+    async def test_only_wrong_types_is_no_reply(self) -> None:
+        with pytest.raises(LifxTimeoutError):
+            await self._ask(
+                Device.SetPower(level=0),
+                [(Device.StatePower.PKT_TYPE, _STATE_POWER)],
+                timeout=0.05,
+            )
+
+    async def test_one_zone_request_accepts_state_zone(self) -> None:
+        reply = await self._ask(
+            MultiZone.GetColorZones(start_index=0, end_index=0),
+            [(MultiZone.StateZone.PKT_TYPE, bytes(10))],
+        )
+        assert isinstance(reply, MultiZone.StateZone)
+
+    @pytest.mark.parametrize(
+        "packet",
+        [
+            Device.GetPower(),
+            Device.SetPower(level=0),
+            Device.EchoRequest(payload=bytes(64)),
+        ],
+        ids=["get", "set", "echo"],
+    )
+    async def test_unhandled_is_still_reported(self, packet: Any) -> None:
+        unhandled = packet.PKT_TYPE.to_bytes(2, "little")
+        with pytest.raises(LifxUnsupportedCommandError):
+            await self._ask(packet, [(Device.StateUnhandled.PKT_TYPE, unhandled)])

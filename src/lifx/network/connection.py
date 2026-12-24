@@ -126,6 +126,19 @@ def _current_request_observer() -> _RequestObserver | None:
     )
 
 
+def _reply_types(request: Any, ack_required: bool) -> frozenset[int]:
+    """Return the packet types that can answer a request.
+
+    A device that does not support the request answers ``StateUnhandled``
+    whatever was asked.
+    """
+    if ack_required:
+        return frozenset({Device.Acknowledgement.PKT_TYPE, _STATE_UNHANDLED_PKT_TYPE})
+    return frozenset(
+        {request.STATE_TYPE, *request._other_reply_types, _STATE_UNHANDLED_PKT_TYPE}
+    )
+
+
 class _ConnectionClosed:
     """Queue sentinel waking requests invalidated by connection close."""
 
@@ -1172,6 +1185,8 @@ class DeviceConnection:
         if max_retries is None:
             max_retries = self.max_retries
 
+        reply_types = _reply_types(request, ack_required)
+
         # Create ONE shared queue for ALL transmissions of this request.
         # Responses from any transmission can satisfy the request (D3-04).
         response_queue: asyncio.Queue[tuple[LifxHeader, bytes] | _ConnectionClosed] = (
@@ -1368,6 +1383,22 @@ class DeviceConnection:
                         f"Response does not match this request: got source "
                         f"{header.source}, sequence {header.sequence}"
                     )
+
+                # The sequence wraps, so a very late reply can carry a number
+                # that has since been given to this request. Pass over a type
+                # that cannot answer it and keep waiting for one that can.
+                if header.pkt_type not in reply_types:
+                    _LOGGER.debug(
+                        {
+                            "class": "DeviceConnection",
+                            "method": "_transmit_and_listen",
+                            "action": "unexpected_reply_type",
+                            "request": type(request).__name__,
+                            "pkt_type": header.pkt_type,
+                            "serial": self.serial,
+                        }
+                    )
+                    continue
 
                 # Record the device's own transport report. Taken here,
                 # after correlation validation, so only a response this
@@ -1724,6 +1755,10 @@ class DeviceConnection:
                     async for header, payload in self._request_stream_impl(
                         packet, timeout=timeout
                     ):
+                        if header.pkt_type == _STATE_UNHANDLED_PKT_TYPE:
+                            raise LifxUnsupportedCommandError(
+                                "Device does not support EchoRequest"
+                            )
                         response_packet = Device.EchoResponse.unpack(payload)
 
                         # Log the request/reply cycle

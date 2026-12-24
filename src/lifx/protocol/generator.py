@@ -252,7 +252,7 @@ def short_packet_name(packet_name: str, category_class: str) -> str:
 
 
 # Requests whose replies do not follow the GetXxx -> StateXxx naming. The first
-# name is the reply recorded as STATE_TYPE.
+# name is the reply recorded as STATE_TYPE, the rest as _other_reply_types.
 RESPONSE_QUIRKS: dict[tuple[str, str], tuple[str, ...]] = {
     # A request covering one zone is answered with StateZone, not StateMultiZone.
     ("MultiZone", "GetColorZones"): ("StateMultiZone", "StateZone"),
@@ -1414,6 +1414,13 @@ def generate_nested_packet_code(
             if response_names:
                 state_pkt_type = packet_lookup[(category, response_names[0])]
                 code.append(f"        STATE_TYPE: ClassVar[int] = {state_pkt_type}")
+            if len(response_names) > 1:
+                others = tuple(
+                    packet_lookup[(category, name)] for name in response_names[1:]
+                )
+                code.append(
+                    f"        _other_reply_types: ClassVar[tuple[int, ...]] = {others}"
+                )
 
             # Format fields_data - split long lists across multiple lines
             # Account for the prefix "        _fields: ClassVar[list[dict[str, Any]]] = " which is ~50 chars

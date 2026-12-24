@@ -997,6 +997,7 @@ class TestResponseTypeBases:
         ) in code
         # The runtime pairing still names the multi-zone reply.
         assert "STATE_TYPE: ClassVar[int] = 506" in code
+        assert "_other_reply_types: ClassVar[tuple[int, ...]] = (503,)" in code
 
     def test_universal_get_uses_get_base(self):
         """A Get outside CAPABILITY_GETS subclasses GetPacket."""
