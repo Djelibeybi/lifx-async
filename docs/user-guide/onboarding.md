@@ -241,7 +241,16 @@ If the host's OpenSSL will not allow TLS 1.0 at all, `onboard()` raises
 `LegacyTlsUnavailableError` naming the OpenSSL version, so the failure is
 attributed to the host and not the device. The option is off by default; the
 [hardware verification status](#hardware-verification-status) says which
-firmware needs it once that is known.
+firmware is known to need it.
+
+A LIFX Original 1000 on a 2014 build of firmware 1.5 needs it: the bulb resets a
+TLS 1.2 handshake and joins the home network when configured with
+`legacy_tls=True`. That build broadcasts every reply to port 56700, whatever port
+the request came from, and does not echo the source and sequence lifx-async uses
+to match replies. Discovery therefore never sees the bulb and verification raises
+`VerifyTimeoutError` even though onboarding worked. Check your router for the
+device before you retry. The version number alone does not identify such a bulb: a
+2015 build that also reports 1.5 replies normally.
 
 ## Events
 
@@ -484,7 +493,7 @@ established.
 | Gate | Question | Status |
 |------|----------|--------|
 | 1 | Which current products still expose a SoftAP and accept packet 305 over TLS | Pending |
-| 2 | Whether TLS 1.2 is accepted by every firmware that still has a SoftAP, or `legacy_tls` is needed more often than "before 2020" suggests | Pending |
+| 2 | Whether TLS 1.2 is accepted by every firmware that still has a SoftAP, or `legacy_tls` is needed more often than "before 2020" suggests | Partly answered: a LIFX Original 1000 on a 2014 build of firmware 1.5 needs `legacy_tls`; other generations pending |
 | 3 | Whether packets 304 (`GetAccessPoints`) and 306 (`StateAccessPoint`) still answer over the TLS channel | Pending |
 | 4 | What a device does with an SSID or password longer than its field (lifx-async rejects them whatever the device does) | Pending |
 | 5 | Whether the SoftAP name carries the serial suffix or the MAC suffix on firmware 3.70 and later, where the two differ by one in the last octet | Pending |
