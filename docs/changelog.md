@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v8.1.7 (2026-12-24)
+
+### Bug Fixes
+
+- Let legacy_tls reach SoftAPs without secure renegotiation
+  ([`7a14631`](https://github.com/Djelibeybi/lifx-async/commit/7a14631e2977a08036c42a67e54e103d13548d5c))
+
+
 ## v8.1.6 (2026-12-24)
 
 ### Bug Fixes
