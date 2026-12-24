@@ -2,6 +2,19 @@
 
 <!-- version list -->
 
+## v8.1.6 (2026-12-24)
+
+### Bug Fixes
+
+- **color**: Move hue toward the target in HSBK.limit_distance_to
+  ([`d9112bd`](https://github.com/Djelibeybi/lifx-async/commit/d9112bdd5df9e6a0b336bf0f4061b34cf4cb4d3f))
+
+### Documentation
+
+- Mark ADR 0003 accepted and match the merged gate
+  ([`e51bdf6`](https://github.com/Djelibeybi/lifx-async/commit/e51bdf6e0ba3c5c0c272c3860de9958afe8fefeb))
+
+
 ## v8.1.5 (2026-12-19)
 
 ### Bug Fixes
