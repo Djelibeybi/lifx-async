@@ -802,8 +802,9 @@ class TestCeilingOverlapRules:
             await ceiling.downlight.start_effect(effect)
             await _shows(ceiling, DIM_BLUE, RED)
             drawn = len(sent)
-            while len(sent) == drawn:
-                await asyncio.sleep(0)
+            async with asyncio.timeout(5):
+                while len(sent) == drawn:
+                    await asyncio.sleep(0)
             await ceiling.set_downlight_colors(GREEN)
 
             first = [kind for kind, _ in sent].index("write")
