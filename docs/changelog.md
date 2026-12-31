@@ -2,6 +2,26 @@
 
 <!-- version list -->
 
+## v8.1.9 (2026-12-31)
+
+### Bug Fixes
+
+- Count the wait before a tile write from the last packet sent
+  ([`8b8a2a0`](https://github.com/Djelibeybi/lifx-async/commit/8b8a2a0ab470a789367e41d90117335c181b5291))
+
+- **devices**: Hold frames back while a tile is written
+  ([`5839714`](https://github.com/Djelibeybi/lifx-async/commit/5839714f776ea534ec360aa07151cedb62f638fb))
+
+- **devices**: Keep component colors right when effects end
+  ([`6a4e915`](https://github.com/Djelibeybi/lifx-async/commit/6a4e9159b70024d543bfab9c36c31d354ca24e0e))
+
+- **devices**: Keep fades and caller changes when effects end
+  ([`e84b3e2`](https://github.com/Djelibeybi/lifx-async/commit/e84b3e2219a556c45dc043411d97a2e3c3e2da66))
+
+- **devices**: Track which colors an effect left dark
+  ([`960a4c4`](https://github.com/Djelibeybi/lifx-async/commit/960a4c424160d0addcb64706b7b16118b80f18b1))
+
+
 ## v8.1.8 (2026-12-24)
 
 
