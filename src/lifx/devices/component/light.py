@@ -924,9 +924,12 @@ class ComponentMatrixLight(MatrixLight):
                 self._known_tile = dict(enumerate(tile))
             if not self._has_component_state():
                 return
+            # A whole-light effect can draw with SetColor, which is no color
+            # anyone chose to remember.
+            chosen = not effect_runner().runs_whole_light(self)
             for fields in self._component_fields:
                 colours = [color] * len(self._component_positions(fields.name))
-                self._set_component_state(fields.name, colours, stored=True)
+                self._set_component_state(fields.name, colours, stored=chosen)
             self._update_component_flags()
         await self._persist_component_state()
 
@@ -960,13 +963,15 @@ class ComponentMatrixLight(MatrixLight):
         if (x == 0 and y == 0) or self._observed_positions.intersection(observed):
             self._observed_positions.clear()
             self._changed_positions.clear()
-        # Frames an effect draws are not colours anyone chose to remember.
+        # Frames an effect draws, on a light component or on the whole light,
+        # are not colors anyone chose to remember.
         protected = (
             bool(self._animating_components())
             or self._writing_tile
             or self._writing_power
             or self._pending_tile.get() is not None
             or self._pending_power.get() is not None
+            or effect_runner().runs_whole_light(self)
         )
         for fields in self._component_fields:
             positions = self._component_positions(fields.name)

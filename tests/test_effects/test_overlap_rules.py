@@ -23,7 +23,7 @@ from lifx.animation.animator import AnimatorStats
 from lifx.color import HSBK
 from lifx.devices.ceiling import CeilingLight
 from lifx.devices.mirror import MirrorLight
-from lifx.effects import EffectPulse
+from lifx.effects import EffectColorloop, EffectPulse
 from lifx.effects.conductor import Conductor
 from lifx.effects.frame_effect import FrameContext, FrameEffect
 from lifx.effects.models import ParticipantKey, PreState
@@ -876,6 +876,48 @@ class TestCeilingOverlapRules:
             # The stream goes on once the tile is written.
             await _shows(ceiling, VIOLET, VIOLET)
             await ceiling.stop_effect()
+
+    @pytest.mark.parametrize("off_first", [False, True])
+    async def test_turning_a_component_on_restores_its_remembered_color(
+        self, ceiling_device, off_first
+    ):
+        """The whole-light effect's frames are not colors anyone chose."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            if off_first:
+                await ceiling.turn_uplight_off()
+            await ceiling.turn_uplight_on()
+
+            await _shows(ceiling, DIM_BLUE, VIOLET)
+
+    async def test_a_color_loop_leaves_remembered_colors_alone(self, ceiling_device):
+        """The loop sets the whole light's color, but its caller did not."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(EffectColorloop(period=4, change=30))
+
+            async def looping() -> bool:
+                return (await _tile(ceiling))[UPLIGHT].hue != DIM_BLUE.hue
+
+            await _eventually(looping)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    async def test_a_refresh_during_an_effect_keeps_remembered_colors(
+        self, ceiling_device
+    ):
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.refresh_state()
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
 
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device
