@@ -10,7 +10,8 @@ colours remembered for the next turn-on.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Collection
+from collections import Counter
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -110,6 +111,9 @@ class ComponentMatrixLight(MatrixLight):
         # Light components whose stored colours were deliberately reset to
         # None, so the next save removes them from the state file too.
         self._unset_stored: set[str] = set()
+        # How many times each light component was given colors by name, so a
+        # restore of older ones can tell that newer ones were chosen since.
+        self._color_choices: Counter[str] = Counter()
         # Light components darkened for an effect on a light that was off, by
         # the turn-on of the other light component or by a restore while the
         # light stayed on for the other: the dark colours left on the tile,
@@ -498,7 +502,9 @@ class ComponentMatrixLight(MatrixLight):
         }
 
     async def _reinstate_stored_colors(
-        self, snapshot: dict[str, list[HSBK] | None]
+        self,
+        snapshot: dict[str, list[HSBK] | None],
+        choices: Mapping[str, int] | None = None,
     ) -> None:
         """Put back stored colours copied before a whole-light software effect.
 
@@ -506,9 +512,18 @@ class ComponentMatrixLight(MatrixLight):
         remember colours (uniform-tile SetColor, power-off capture), and tile
         reads while frames play adopt frame colours. None of those are colours
         the user chose, so the copy taken before the effect wins.
+
+        Args:
+            snapshot: Both light components' stored colours
+            choices: The colour choices counted when the snapshot was taken.
+                A light component with a newer one keeps it. None puts both
+                light components back whatever was chosen since.
         """
         async with self._component_operation():
             for fields in self._component_fields:
+                name = fields.name
+                if choices is not None and self._color_choices[name] != choices[name]:
+                    continue
                 colours = snapshot[fields.name]
                 if colours is None:
                     self._unset_stored_colors(fields.name)
@@ -698,6 +713,7 @@ class ComponentMatrixLight(MatrixLight):
         await self._stop_component_effect(component)
         async with self._component_operation():
             await self._set_component_colors_owned(component, targets, duration)
+            self._color_choices[component] += 1
         await self._persist_component_state()
 
     async def _set_component_colors_owned(
@@ -732,10 +748,12 @@ class ComponentMatrixLight(MatrixLight):
             if colors is not None
             else None
         )
-        await self._stop_component_effect(component)
+        stopped = await self._stop_component_effect(component)
         async with self._component_operation():
             if await self._power_for_update() == 0:
-                await self._light_component_from_off(component, targets, duration)
+                await self._light_component_from_off(
+                    component, targets, duration, after_effect=stopped
+                )
             else:
                 # Adopt a new observation before selecting restoration colours;
                 # an external change discovered by this read must win too.
@@ -747,16 +765,31 @@ class ComponentMatrixLight(MatrixLight):
                 await self._set_component_colors_owned(
                     component, targets, duration, tile
                 )
+                if colors is not None:
+                    self._color_choices[component] += 1
         await self._persist_component_state()
 
     async def _light_component_from_off(
-        self, component: str, targets: list[HSBK] | None, duration: float
+        self,
+        component: str,
+        targets: list[HSBK] | None,
+        duration: float,
+        *,
+        after_effect: bool = False,
     ) -> list[HSBK]:
         """Preload one side, darken the other and power on; caller owns the op.
+
+        Args:
+            component: The light component to light
+            targets: Its colors, or None to restore or infer them
+            duration: Transition duration in seconds
+            after_effect: Whether an effect was just stopped on it, which may
+                have been drawing on the whole light
 
         Returns:
             The darkened light component's colours from before
         """
+        chosen = targets is not None
         tile = await self._tile_colors_for_update()
         if targets is None:
             targets = await self._determine_component_brightness(component, tile)
@@ -771,7 +804,11 @@ class ComponentMatrixLight(MatrixLight):
         await self._write_tile(tile, preload)
         # The tile is confirmed even if the subsequent power write fails.
         self._set_stored_colors(component, targets)
-        if not is_dark(other_colours):
+        if chosen:
+            self._color_choices[component] += 1
+        # What an effect drew on the other side is not a color anyone chose.
+        drawn = after_effect or other in self._animating_components()
+        if not drawn and not is_dark(other_colours):
             self._set_stored_colors(other, other_colours)
         await self._write_power(True, duration)
         return other_colours
@@ -849,6 +886,8 @@ class ComponentMatrixLight(MatrixLight):
             # stop that brought us here records its own debt afterwards.
             self._left_dark.pop(component, None)
             self._set_stored_colors(component, stored)
+            if colors is not None:
+                self._color_choices[component] += 1
         await self._persist_component_state()
 
     async def _determine_component_brightness(
@@ -891,15 +930,18 @@ class ComponentMatrixLight(MatrixLight):
             if self._state is None:
                 await self._initialize_state()
             tile = None if on else await self._tile_colors_for_update()
+            # A whole-light effect's colors are not ones anyone chose.
+            chosen = not effect_runner().runs_whole_light(self)
             await self._write_power(level, duration)
             if tile is not None:
                 self._known_tile = dict(enumerate(tile))
                 self._publish_tile(tile)
-                for fields in self._component_fields:
-                    self._set_stored_colors(
-                        fields.name,
-                        [tile[p] for p in self._component_positions(fields.name)],
-                    )
+                if chosen:
+                    for fields in self._component_fields:
+                        self._set_stored_colors(
+                            fields.name,
+                            [tile[p] for p in self._component_positions(fields.name)],
+                        )
         if not on:
             await self._persist_component_state()
 
@@ -913,6 +955,9 @@ class ComponentMatrixLight(MatrixLight):
                 return
             self._observed_positions.clear()
             self._changed_positions.clear()
+            # A whole-light effect can draw with SetColor, which is no color
+            # anyone chose to remember.
+            chosen = not effect_runner().runs_whole_light(self)
             try:
                 await super().set_color(color, duration)
             except BaseException:
@@ -926,7 +971,8 @@ class ComponentMatrixLight(MatrixLight):
                 return
             for fields in self._component_fields:
                 colours = [color] * len(self._component_positions(fields.name))
-                self._set_component_state(fields.name, colours, stored=True)
+                self._set_component_state(fields.name, colours, stored=chosen)
+                self._color_choices[fields.name] += chosen
             self._update_component_flags()
         await self._persist_component_state()
 
@@ -960,13 +1006,15 @@ class ComponentMatrixLight(MatrixLight):
         if (x == 0 and y == 0) or self._observed_positions.intersection(observed):
             self._observed_positions.clear()
             self._changed_positions.clear()
-        # Frames an effect draws are not colours anyone chose to remember.
+        # Frames an effect draws, on a light component or on the whole light,
+        # are not colors anyone chose to remember.
         protected = (
             bool(self._animating_components())
             or self._writing_tile
             or self._writing_power
             or self._pending_tile.get() is not None
             or self._pending_power.get() is not None
+            or effect_runner().runs_whole_light(self)
         )
         for fields in self._component_fields:
             positions = self._component_positions(fields.name)

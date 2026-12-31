@@ -269,6 +269,22 @@ class Conductor(OverlapRules):
             for participant in filtered_participants:
                 resolve(participant)[0]._clear_paint_record()
 
+        async with self._keeping_colors(filtered_participants):
+            await self._take_over_and_start(effect, filtered_participants, supplied)
+
+    async def _take_over_and_start(
+        self,
+        effect: LIFXEffect,
+        filtered_participants: list[Participant],
+        supplied: Mapping[ParticipantKey, PreState],
+    ) -> None:
+        """Start an effect on compatible participants, over what they run.
+
+        Args:
+            effect: The effect instance to execute
+            filtered_participants: The compatible lights and light components
+            supplied: Prior states by participant key; see ``_start()``
+        """
         # Newest wins: stop whatever each participant already runs, with no
         # restore in between, before this effect captures or inherits.
         inherited, components = await self._take_over(effect, filtered_participants)
@@ -333,7 +349,12 @@ class Conductor(OverlapRules):
                 await self._power_on_components(effect, filtered_participants)
                 animators = await self._create_animators(effect, filtered_participants)
                 lend_writers(effect, animators)
-                await effect.async_setup(setup)
+                try:
+                    await effect.async_setup(setup)
+                except BaseException:
+                    # As in _create_animators(): the run never starts.
+                    effect.close_animators()
+                    raise
 
             # Create background task for the effect
             task = asyncio.create_task(self._run_effect_with_cleanup(effect, lights))
@@ -440,6 +461,18 @@ class Conductor(OverlapRules):
         if not compatible:
             return
 
+        async with self._keeping_colors(compatible):
+            await self._take_over_and_add(effect, compatible)
+
+    async def _take_over_and_add(
+        self, effect: LIFXEffect, compatible: list[Participant]
+    ) -> None:
+        """Add compatible participants to an effect, over what they run.
+
+        Args:
+            effect: The effect to add them to
+            compatible: The compatible lights and light components
+        """
         # Newest wins, as in start(): a light running another effect leaves
         # that run with no restore in between. An effect that is not running
         # here takes no light from anywhere.
@@ -857,29 +890,36 @@ class Conductor(OverlapRules):
         duration_ms = int(1500 / effect.fps)
         writers: list[AnimatorWriter] = []
 
-        for participant in participants:
-            if isinstance(participant, LightComponent):
-                writers.append(
-                    await component_writer(
-                        participant.light, participant.name, duration_ms
-                    )
-                )
-                continue
-            rings = ring_names(participant)
-            if rings:
-                # A whole-light Mirror effect draws each ring through a writer
-                light = cast("ComponentMatrixLight", participant)
-                for ring in rings:
+        try:
+            for participant in participants:
+                if isinstance(participant, LightComponent):
                     writers.append(
                         await component_writer(
-                            light, ring, duration_ms, whole_light=True
+                            participant.light, participant.name, duration_ms
                         )
                     )
-                continue
-            # start() and add_lights() already applied the Thread guard, and
-            # left serialized lights out of effects that stream frames.
-            animator = await participant.animator._prepare_geometry()
-            writers.append(animator._writer(duration_ms=duration_ms))
+                    continue
+                rings = ring_names(participant)
+                if rings:
+                    # A whole-light Mirror effect draws each ring through a writer
+                    light = cast("ComponentMatrixLight", participant)
+                    for ring in rings:
+                        writers.append(
+                            await component_writer(
+                                light, ring, duration_ms, whole_light=True
+                            )
+                        )
+                    continue
+                # start() and add_lights() already applied the Thread guard, and
+                # left serialized lights out of effects that stream frames.
+                animator = await participant.animator._prepare_geometry()
+                writers.append(animator._writer(duration_ms=duration_ms))
+        except BaseException:
+            # The run never starts, so a light component's writer left open
+            # would hold its cells for good.
+            for writer in writers:
+                writer.close()
+            raise
 
         return writers
 

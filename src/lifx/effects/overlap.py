@@ -12,15 +12,20 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from lifx.devices.component.effect_support import (
+    color_choices,
     component_positions,
     component_writer,
     other_component,
+    reinstate_stored_colors,
+    stored_colors_snapshot,
     undarkened,
 )
+from lifx.devices.component.light import ComponentMatrixLight
 from lifx.effects.frame_effect import (
     FrameEffect,
     borrowed_writers,
@@ -37,7 +42,7 @@ from lifx.effects.models import (
 from lifx.effects.participants import Member, drawn_members, key_of, resolve
 
 if TYPE_CHECKING:
-    from lifx.devices.component.light import ComponentMatrixLight
+    from lifx.color import HSBK
     from lifx.devices.component.participant import ComponentName
     from lifx.devices.light import Light
     from lifx.effects.base import LIFXEffect
@@ -281,6 +286,38 @@ class OverlapRules:
         if await self._move_whole_light(light, component) is None:
             await self._remove([(light, None)], restore_state=False)
         return running.prestate
+
+    @classmethod
+    @asynccontextmanager
+    async def _keeping_colors(
+        cls, participants: Sequence[Participant]
+    ) -> AsyncIterator[None]:
+        """Keep the remembered colors of lights that already run an effect.
+
+        A light leaves its old run with no restore, so it still shows what
+        that effect drew. A read before the new effect protects the light
+        would take those for colors someone chose, so the ones from before
+        the takeover are put back after it, whether or not it succeeds. A
+        light component its caller gives new colors meanwhile keeps those.
+
+        Args:
+            participants: What an effect is about to start on, before it takes
+                over from the effects already there
+        """
+        kept: list[
+            tuple[ComponentMatrixLight, dict[str, list[HSBK] | None], Mapping[str, int]]
+        ] = []
+        for participant in participants:
+            light, _ = resolve(participant)
+            if isinstance(light, ComponentMatrixLight) and cls._runs_any(light):
+                stored = stored_colors_snapshot(light)
+                if stored is not None:
+                    kept.append((light, stored, color_choices(light)))
+        try:
+            yield
+        finally:
+            for light, stored, choices in kept:
+                await reinstate_stored_colors(light, stored, choices)
 
     async def _move_whole_light(
         self, light: ComponentMatrixLight, leaving: ComponentName

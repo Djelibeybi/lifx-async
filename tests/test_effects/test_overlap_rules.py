@@ -14,8 +14,8 @@ import socket
 import struct
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager
-from unittest.mock import MagicMock, patch
+from contextlib import asynccontextmanager, nullcontext
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -23,11 +23,13 @@ from lifx.animation.animator import AnimatorStats
 from lifx.color import HSBK
 from lifx.devices.ceiling import CeilingLight
 from lifx.devices.mirror import MirrorLight
-from lifx.effects import EffectPulse
+from lifx.effects import EffectColorloop, EffectPulse
+from lifx.effects.base import LIFXEffect
 from lifx.effects.conductor import Conductor
 from lifx.effects.frame_effect import FrameContext, FrameEffect
 from lifx.effects.models import ParticipantKey, PreState
 from lifx.effects.overlap import inherit_components
+from lifx.exceptions import LifxTimeoutError
 from lifx.products import get_product
 from lifx.protocol import packets
 from tests.test_devices import test_component_transitions as transitions
@@ -84,6 +86,22 @@ class _Solid(FrameEffect):
         self.contexts.append(ctx)
         self.drawn.set()
         return [self.colour] * ctx.pixel_count
+
+
+class _SetsColor(LIFXEffect):
+    """Sets the whole light's color once, drawing no frames."""
+
+    def __init__(self, color: HSBK) -> None:
+        super().__init__(power_on=False)
+        self.color = color
+
+    @property
+    def name(self) -> str:
+        return "sets color"
+
+    async def async_play(self) -> None:
+        await self.participants[0].set_color(self.color)
+        await asyncio.Event().wait()
 
 
 class _Counting(FrameEffect):
@@ -876,6 +894,303 @@ class TestCeilingOverlapRules:
             # The stream goes on once the tile is written.
             await _shows(ceiling, VIOLET, VIOLET)
             await ceiling.stop_effect()
+
+    @pytest.mark.parametrize("off_first", [False, True])
+    async def test_turning_a_component_on_restores_its_remembered_color(
+        self, ceiling_device, off_first
+    ):
+        """The whole-light effect's frames are not colors anyone chose."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            if off_first:
+                await ceiling.turn_uplight_off()
+            await ceiling.turn_uplight_on()
+
+            await _shows(ceiling, DIM_BLUE, VIOLET)
+
+    async def test_a_color_loop_leaves_remembered_colors_alone(self, ceiling_device):
+        """The loop sets the whole light's color, but its caller did not."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(EffectColorloop(period=4, change=30))
+
+            async def looping() -> bool:
+                return (await _tile(ceiling))[UPLIGHT].hue != DIM_BLUE.hue
+
+            await _eventually(looping)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    @pytest.mark.parametrize("on", ["light", "uplight", "downlight"])
+    @pytest.mark.parametrize("loop", [False, True])
+    async def test_powering_off_during_an_effect_keeps_remembered_colors(
+        self, ceiling_device, on, loop
+    ):
+        """Power-off saves what the light shows, but not an effect's colors."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            target = ceiling if on == "light" else getattr(ceiling, on)
+            before = await _tile(ceiling)
+            await target.start_effect(
+                EffectColorloop(period=4, change=30) if loop else _Solid(VIOLET)
+            )
+
+            async def drawing() -> bool:
+                return await _tile(ceiling) != before
+
+            await _eventually(drawing)
+            await ceiling.set_power(False)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    @pytest.mark.parametrize("effect", ["whole", "downlight", "set_color"])
+    async def test_a_component_lit_from_off_keeps_the_others_remembered_colors(
+        self, ceiling_device, effect
+    ):
+        """The other one goes dark still showing what the effect drew on it."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            if effect == "downlight":
+                await ceiling.downlight.start_effect(_Solid(VIOLET))
+            else:
+                await ceiling.start_effect(
+                    _Solid(VIOLET) if effect == "whole" else _SetsColor(VIOLET)
+                )
+            uplight = DIM_BLUE if effect == "downlight" else VIOLET
+            await _shows(ceiling, uplight, VIOLET)
+            await ceiling.set_power(False)
+
+            await ceiling.turn_uplight_on()
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    @pytest.mark.parametrize("off_first", [False, True])
+    @pytest.mark.parametrize("whole", ["frames", "set_color", "pulse"])
+    async def test_an_effect_taking_a_component_keeps_the_others_remembered_colors(
+        self, ceiling_device, whole, off_first
+    ):
+        """The other one still shows what the whole-light effect drew on it."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            before = await _tile(ceiling)
+            await ceiling.start_effect(
+                _Solid(VIOLET)
+                if whole == "frames"
+                else _SetsColor(VIOLET)
+                if whole == "set_color"
+                else EffectPulse(mode="breathe", period=4, cycles=5, color=AMBER)
+            )
+
+            async def drawing() -> bool:
+                return await _tile(ceiling) != before
+
+            await _eventually(drawing)
+            if off_first:
+                await ceiling.set_power(False)
+
+            await ceiling.uplight.start_effect(_Solid(AMBER, power_on=True))
+
+            assert await ceiling.get_power() > 0
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    @pytest.mark.parametrize("frames", [False, True])
+    async def test_replacing_a_component_effect_keeps_its_remembered_colors(
+        self, ceiling_device, frames
+    ):
+        """The whole-light effect finds the other effect's last frame there."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.downlight.start_effect(_Solid(AMBER))
+            await _shows(ceiling, DIM_BLUE, AMBER)
+
+            await ceiling.start_effect(_Solid(VIOLET) if frames else _SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    async def test_adding_a_component_to_an_effect_keeps_the_others_remembered_colors(
+        self, ceiling_device, emulator_devices
+    ):
+        """As starting one on it does, when a whole-light effect gives way."""
+        ceiling, elsewhere = ceiling_device, emulator_devices[6]
+        async with elsewhere, _prepared(ceiling):
+            conductor = Conductor()
+            effect = _Solid(AMBER)
+            await conductor.start(effect, [elsewhere])
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.set_power(False)
+            effect.power_on = True
+
+            await conductor.add_lights(effect, [ceiling.uplight])
+
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+            await conductor.stop([elsewhere])
+
+    @pytest.mark.parametrize("error", [LifxTimeoutError, asyncio.CancelledError])
+    @pytest.mark.parametrize("step", ["_create_animators", "async_setup", "add_lights"])
+    async def test_a_failed_takeover_keeps_remembered_colors(
+        self, ceiling_device, emulator_devices, monkeypatch, step, error
+    ):
+        """The old effect is gone by then, leaving its colors on the light."""
+        ceiling, elsewhere = ceiling_device, emulator_devices[6]
+        async with elsewhere, _prepared(ceiling):
+            conductor = Conductor()
+            effect = _Solid(AMBER, power_on=True)
+            if step == "add_lights":
+                await conductor.start(effect, [elsewhere])
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.set_power(False)
+
+            failing = AsyncMock(side_effect=error("no answer"))
+            on = effect if step == "async_setup" else conductor
+            name = "_create_animators" if step == "add_lights" else step
+            with monkeypatch.context() as patched:
+                patched.setattr(on, name, failing)
+                with pytest.raises(error):
+                    if step == "add_lights":
+                        await conductor.add_lights(effect, [ceiling.uplight])
+                    else:
+                        await conductor.start(effect, [ceiling.uplight])
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+            # Nor does reading back what the old effect left there change them.
+            await ceiling.refresh_state()
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+            await conductor.stop([elsewhere])
+
+    @pytest.mark.parametrize("fails", [False, True])
+    @pytest.mark.parametrize(
+        ("write", "remembered"),
+        [
+            (lambda c: c.set_downlight_colors(AMBER), AMBER),
+            (lambda c: c.turn_downlight_on(AMBER), AMBER),
+            (lambda c: c.turn_downlight_off(AMBER), AMBER),
+            (lambda c: c.set_color(AMBER), AMBER),
+            # Naming no color chooses none: what shows is the old effect's.
+            (lambda c: c.turn_downlight_off(), GREEN),
+        ],
+        ids=["set", "on", "off", "whole light", "off, no color"],
+    )
+    async def test_a_color_chosen_during_a_takeover_is_remembered(
+        self, ceiling_device, monkeypatch, write, remembered, fails
+    ):
+        """It is newer than the colors kept from before the takeover."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            effect = _Solid(AMBER)
+            waiting, go = asyncio.Event(), asyncio.Event()
+
+            async def slow_setup(_participants: object) -> None:
+                waiting.set()
+                await go.wait()
+                if fails:
+                    raise LifxTimeoutError("no answer")
+
+            monkeypatch.setattr(effect, "async_setup", slow_setup)
+            start = asyncio.create_task(ceiling.uplight.start_effect(effect))
+            await asyncio.wait_for(waiting.wait(), 5)
+            await write(ceiling)
+            go.set()
+            with pytest.raises(LifxTimeoutError) if fails else nullcontext():
+                await start
+
+            assert ceiling.state.stored_downlight_colors == [remembered] * DOWNLIGHT
+
+    async def test_a_color_chosen_from_off_during_a_takeover_is_remembered(
+        self, ceiling_device, monkeypatch
+    ):
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.set_power(False)
+            effect = _Solid(AMBER)
+
+            async def setup(_participants: object) -> None:
+                await ceiling.turn_downlight_on(AMBER)
+
+            monkeypatch.setattr(effect, "async_setup", setup)
+            await ceiling.uplight.start_effect(effect)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [AMBER] * DOWNLIGHT
+
+    async def test_a_light_with_no_state_yet_takes_over_an_effect(self, ceiling_device):
+        """A second object for the light has no remembered colors to keep."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            second = CeilingLight(ceiling.serial, ceiling.ip, ceiling.port)
+
+            async with Conductor._keeping_colors([second.uplight]):
+                pass
+
+            assert second._stored_colors_snapshot() is None
+
+    async def test_a_refresh_during_an_effect_keeps_remembered_colors(
+        self, ceiling_device
+    ):
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.refresh_state()
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    async def test_a_start_cancelled_part_way_leaves_no_component_held(
+        self, ceiling_device, monkeypatch
+    ):
+        """A held component's writes go to frames that nothing sends."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            borrow = ceiling._component_writer
+
+            async def cancelled_on_the_downlight(component: str, *args, **kwargs):
+                if component == "downlight":
+                    raise asyncio.CancelledError
+                return await borrow(component, *args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    ceiling, "_component_writer", cancelled_on_the_downlight
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await Conductor().start(
+                        _Solid(VIOLET), [ceiling.uplight, ceiling.downlight]
+                    )
+
+            await ceiling.set_uplight_color(AMBER)
+            await _shows(ceiling, AMBER, GREEN)
+
+    async def test_an_effect_that_fails_to_set_up_leaves_no_component_held(
+        self, ceiling_device, monkeypatch
+    ):
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            effect = _Solid(VIOLET)
+            failing = AsyncMock(side_effect=LifxTimeoutError("no answer"))
+            monkeypatch.setattr(effect, "async_setup", failing)
+            with pytest.raises(LifxTimeoutError):
+                await ceiling.uplight.start_effect(effect)
+
+            await ceiling.set_uplight_color(AMBER)
+            await _shows(ceiling, AMBER, GREEN)
 
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device
