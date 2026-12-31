@@ -210,6 +210,12 @@ class TestSuppliedWatcher:
     ) -> None:
         with emulator((SERIAL,)) as port:
             async with loopback_watcher(port) as watcher:
+                # These short sweeps end before discovery repeats its broadcast,
+                # so one lost datagram needs another sweep.
+                for _ in range(5):
+                    if watcher.get(SERIAL) is not None:
+                        break
+                    await watcher.sweep()
                 assert watcher.get(SERIAL) is not None
                 with pytest.raises(VerifyTimeoutError) as info:
                     await _onboard(home_network, verify=watcher, verify_timeout=0.2)

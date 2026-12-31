@@ -79,6 +79,20 @@ async def reinstate_stored_colors(
     await light._reinstate_stored_colors(snapshot)
 
 
+def undarkened(light: ComponentMatrixLight, tile: list[HSBK]) -> list[HSBK]:
+    """Undo in a captured tile the darkening done for earlier effects.
+
+    Args:
+        light: The light the tile was captured from
+        tile: The whole tile, in buffer order
+
+    Returns:
+        A copy in which each light component an effect left dark has its
+        colours from before that effect
+    """
+    return light._undarkened(tile)
+
+
 async def restore_component(
     light: ComponentMatrixLight,
     component: ComponentName,

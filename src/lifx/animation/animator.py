@@ -33,10 +33,12 @@ Example:
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import time
 import warnings
-from collections.abc import Callable, Collection
+from collections.abc import AsyncIterator, Callable, Collection
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -69,6 +71,10 @@ if TYPE_CHECKING:
     from lifx.devices.matrix import MatrixLight
     from lifx.devices.multizone import MultiZoneLight
 
+#: Seconds between a frame and a tile write sent after it. Firmware takes frames
+#: this far apart, and in testing ignored no write sent 20 ms or more after one.
+_FRAME_CLEARANCE = 0.05
+
 
 @dataclass(frozen=True)
 class AnimatorStats:
@@ -77,14 +83,15 @@ class AnimatorStats:
     Attributes:
         packets_sent: Number of packets sent
         total_time_ms: Total time for the operation in milliseconds
-        gated: Whether this frame was dropped by ack-gated flow control.
+        gated: Whether this frame was dropped by ack-gated flow control, or
+            because a tile write to the same light was in progress.
             A gated frame sends nothing, consumes no sequence
             numbers, and skips framebuffer work entirely -- latest-frame-wins
             means the caller should simply send its next frame rather than
             queue or retry this one.
         acks_outstanding: The number of probe acks outstanding immediately
-            after this call (for a gated frame, the count that caused the
-            gate; for a sent frame, the count including this frame's own
+            after this call (for a frame dropped by flow control, the count
+            that caused the gate; for a sent frame, the count including this frame's own
             probe). Purely for observability -- consumers cannot configure
             flow control.
     """
@@ -434,6 +441,9 @@ class Animator:
         self._addr: SocketAddress | None = None
         self._socket: socket.socket | None = None
         self._ack_gate = AckGate()
+        self._last_frame_at: float | None = None
+        # Tile writes in progress, which hold frames back
+        self._tile_writes = 0
         self._geometry: _Geometry | None = None
         self._device: Light | None = None
         # Light component slots: the open writers, each slot's latest frame,
@@ -1155,7 +1165,7 @@ class Animator:
             raise LifxNetworkError("Animator UDP session is incomplete")
         now = time.monotonic()
         self._ack_gate.sweep(sock, self._source, now)
-        if self._ack_gate.gated:
+        if self._ack_gate.gated or self._tile_writes:
             return AnimatorStats(
                 packets_sent=0,
                 total_time_ms=(time.perf_counter() - start_time) * 1000,
@@ -1190,6 +1200,8 @@ class Animator:
             if i == self._probe_index:
                 self._ack_gate.track(sequence, now)
             self._sequence = (sequence + 1) % 256
+            # Read after each packet: building and sending a frame takes time.
+            self._last_frame_at = time.monotonic()
 
         end_time = time.perf_counter()
 
@@ -1198,6 +1210,25 @@ class Animator:
             total_time_ms=(end_time - start_time) * 1000,
             acks_outstanding=self._ack_gate.outstanding_count,
         )
+
+    @asynccontextmanager
+    async def _frames_held_back(self) -> AsyncIterator[None]:
+        """Hold frames back while a tile is written, clear of the last one.
+
+        Matrix firmware can acknowledge a tile write that arrives within about
+        12 ms of a frame and still not show it. Entering waits until the last
+        frame is far enough behind. Frames sent from then until the write is
+        done are dropped like any gated frame, so none can land just before it.
+        """
+        self._tile_writes += 1
+        try:
+            if self._last_frame_at is not None:
+                wait = self._last_frame_at + _FRAME_CLEARANCE - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            yield
+        finally:
+            self._tile_writes -= 1
 
     def _follow(self, ip: str, port: int) -> None:
         """Send every later frame to a new endpoint; see `Device.update_address`.
