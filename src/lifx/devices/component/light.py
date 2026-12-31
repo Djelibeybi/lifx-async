@@ -110,6 +110,10 @@ class ComponentMatrixLight(MatrixLight):
         # Light components whose stored colours were deliberately reset to
         # None, so the next save removes them from the state file too.
         self._unset_stored: set[str] = set()
+        # Light components an effect's restore darkened while the light stayed
+        # on for the other: the dark colours left on the tile, and the colours
+        # from before the effect. Forgotten when the light is next powered on.
+        self._left_dark: dict[str, tuple[list[HSBK | None], list[HSBK]]] = {}
 
     def _component_positions(self, component: str) -> tuple[int, ...]:
         """Return buffer positions in the device's public colour order."""
@@ -302,15 +306,23 @@ class ComponentMatrixLight(MatrixLight):
         one. While the other light component still holds exactly those
         darkened colours and draws no effect, its earlier colours go back
         too, so a whole-light power-on shows both light components as they
-        were. A darkened light component whose caller changed it since keeps
-        that change.
+        were. So do those of one whose own effect was stopped earlier, while
+        the light had to stay on. A darkened light component whose caller
+        changed it since keeps that change.
 
         Args:
             component: The light component the effect drew on
             before: The whole tile, in buffer order, captured before the effect
         """
         async with self._component_operation():
+            positions = self._component_positions(component)
             if await self._power_for_update() != 0:
+                # The other light component keeps the light on: the restore
+                # that powers it off later puts these colours back.
+                self._left_dark[component] = (
+                    [self._known_tile.get(p) for p in positions],
+                    [before[p] for p in positions],
+                )
                 return
             # The light acknowledges the power-off before it goes dark; a
             # write in that window flashes the earlier picture, so nothing is
@@ -322,15 +334,19 @@ class ComponentMatrixLight(MatrixLight):
             if not off:
                 return
             tile = await self._tile_colors_for_update()
-            for position in self._component_positions(component):
+            for position in positions:
                 tile[position] = before[position]
             other = self._other_component(component)
             other_positions = self._component_positions(other)
-            if other not in self._animating_components() and all(
-                tile[p] == self._unlit(before[p]) for p in other_positions
-            ):
-                for position in other_positions:
-                    tile[position] = before[position]
+            shown = [tile[p] for p in other_positions]
+            earlier = [before[p] for p in other_positions]
+            darkened = [self._unlit(colour) for colour in earlier]
+            left_dark, own_earlier = self._left_dark.get(other, (darkened, earlier))
+            if shown == left_dark:
+                darkened, earlier = shown, own_earlier
+            if other not in self._animating_components() and shown == darkened:
+                for position, colour in zip(other_positions, earlier):
+                    tile[position] = colour
             await self._write_tile(tile, 0.0)
 
     async def _power_on_component(self, component: str, duration: float) -> None:
@@ -600,6 +616,8 @@ class ComponentMatrixLight(MatrixLight):
         )
         self._observed_positions.clear()
         self._changed_positions.clear()
+        if on:
+            self._left_dark.clear()
         if self._state is not None:
             self._state.power = _POWER_ON if on else 0
             self._update_component_flags()
@@ -770,6 +788,10 @@ class ComponentMatrixLight(MatrixLight):
                 [tile[p] for p in self._component_positions(other)]
             )
             if other_dark:
+                if stopped:
+                    # The effect's next frame would have carried the other's
+                    # latest change. It never comes, so send it here.
+                    await self._write_tile(tile, 0.0)
                 await self._write_power(False, duration)
                 # Turning the last lit component off is a component write even
                 # though only the whole light's power goes out.

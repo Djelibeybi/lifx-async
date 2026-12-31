@@ -583,6 +583,75 @@ class TestCeilingOverlapRules:
             await ceiling.uplight.stop_effect()
             assert await ceiling.get_power() == 0
 
+    @pytest.mark.parametrize("first", ["uplight", "downlight"])
+    async def test_a_light_that_was_off_keeps_its_picture_after_stopping_in_turn(
+        self, ceiling_device, first
+    ):
+        """The component stopped first comes back at the next power-on too."""
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.set_power(False)
+            await ceiling.start_effect(_Solid(VIOLET, power_on=True))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await _powered_on(ceiling)
+
+            last = "downlight" if first == "uplight" else "uplight"
+            await getattr(ceiling, first).stop_effect()
+            await getattr(ceiling, last).stop_effect()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            assert await _tile(ceiling) == [GREEN] * DOWNLIGHT + [DIM_BLUE]
+
+    async def test_components_turned_off_in_one_frame_all_stay_dark(
+        self, ceiling_device
+    ):
+        """The power-off does not overtake the write that darkened the first.
+
+        A held component's change goes out with the effect's next frame. The
+        last component can power the light off before that frame.
+        """
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            await ceiling.turn_uplight_off()
+            await ceiling.turn_downlight_off()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            tile = await _tile(ceiling)
+            assert tile[DOWNLIGHT].brightness == 0
+            # Its colors stay on the tile for the next power-on.
+            assert any(color.brightness > 0 for color in tile[:DOWNLIGHT])
+
+    async def test_a_component_left_dark_stays_dark_after_the_next_power_on(
+        self, ceiling_device
+    ):
+        """Colors an earlier effect owed a component do not outlive its run."""
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.set_power(False)
+            await ceiling.start_effect(_Solid(VIOLET, power_on=True))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await _powered_on(ceiling)
+            await ceiling.uplight.stop_effect()
+            await ceiling.turn_downlight_off()
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+
+            await ceiling.downlight.start_effect(_Solid(RED, power_on=True))
+            await _powered_on(ceiling)
+            await ceiling.downlight.stop_effect()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            assert (await _tile(ceiling))[DOWNLIGHT].brightness == 0
+
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device
     ):
