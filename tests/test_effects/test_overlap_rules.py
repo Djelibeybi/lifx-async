@@ -13,7 +13,8 @@ import asyncio
 import socket
 import struct
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -435,6 +436,28 @@ async def _prepare(ceiling: CeilingLight) -> None:
     await asyncio.sleep(0.6)  # let the pending write settle
 
 
+@asynccontextmanager
+async def _stopping(light: CeilingLight | MirrorLight) -> AsyncIterator[None]:
+    """Stop the light's effects at the end, even if the test fails.
+
+    The light outlives the test, so an effect left on it would still be there,
+    on a closed event loop, when the next test starts.
+    """
+    async with light:
+        try:
+            yield
+        finally:
+            await light.stop_effect()
+
+
+@asynccontextmanager
+async def _prepared(ceiling: CeilingLight) -> AsyncIterator[CeilingLight]:
+    """The light, prepared, with its effects stopped at the end."""
+    async with _stopping(ceiling):
+        await _prepare(ceiling)
+        yield ceiling
+
+
 async def _shows(ceiling: CeilingLight, uplight: HSBK, downlight: HSBK) -> None:
     async def check() -> bool:
         tile = await _tile(ceiling)
@@ -458,8 +481,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             components = Conductor()
             await components.start(_Solid(RED), [ceiling.uplight])
             await components.start(_Solid(WHITE), [ceiling.downlight])
@@ -487,8 +509,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             await ceiling.uplight.start_effect(_Solid(RED, power_on=True))
 
@@ -509,8 +530,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Solid(VIOLET)
             await conductor.start(whole, [ceiling])
@@ -542,8 +562,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Solid(VIOLET)
             await conductor.start(whole, [ceiling])
@@ -570,8 +589,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             conductor = Conductor()
             whole = _Solid(VIOLET, power_on=True)
@@ -593,8 +611,7 @@ class TestCeilingOverlapRules:
     ):
         """The component stopped first comes back at the next power-on too."""
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             await ceiling.start_effect(_Solid(VIOLET, power_on=True))
             await _shows(ceiling, VIOLET, VIOLET)
@@ -617,8 +634,7 @@ class TestCeilingOverlapRules:
         last component can power the light off before that frame.
         """
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.start_effect(_Solid(VIOLET))
             await _shows(ceiling, VIOLET, VIOLET)
             # No frame leaves between the two calls, however long they take.
@@ -640,8 +656,7 @@ class TestCeilingOverlapRules:
     ):
         """Colors an earlier effect owed a component do not outlive its run."""
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             await ceiling.start_effect(_Solid(VIOLET, power_on=True))
             await _shows(ceiling, VIOLET, VIOLET)
@@ -666,8 +681,7 @@ class TestCeilingOverlapRules:
     ):
         """Dark by the caller's choice, even in the color the light had before."""
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             if stopped_first:
                 await ceiling.start_effect(_Solid(VIOLET, power_on=True))
@@ -691,8 +705,7 @@ class TestCeilingOverlapRules:
     ):
         """Turning off a component a stop left dark is a caller's change too."""
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             await ceiling.start_effect(_Solid(VIOLET, power_on=True))
             await _shows(ceiling, VIOLET, VIOLET)
@@ -712,8 +725,7 @@ class TestCeilingOverlapRules:
     ):
         """The second effect finds its component already dark for the first."""
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             await ceiling.downlight.start_effect(_Solid(RED, power_on=True))
             await _powered_on(ceiling)
@@ -734,8 +746,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             await ceiling.set_power(False)
             await ceiling.downlight.start_effect(_Solid(RED, power_on=True))
             await _powered_on(ceiling)
@@ -773,8 +784,7 @@ class TestCeilingOverlapRules:
         The emulator does not, so this checks when each packet leaves.
         """
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             sent: list[tuple[str, float]] = []
             deliver, write = ceiling.animator._send_slot, ceiling.set64
 
@@ -808,8 +818,7 @@ class TestCeilingOverlapRules:
         Frames go on streaming, so this reads the packets that really leave.
         """
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             effect = _Solid(VIOLET)
             await ceiling.start_effect(effect)
             await _shows(ceiling, VIOLET, VIOLET)
@@ -871,8 +880,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Solid(VIOLET)
             await conductor.start(whole, [ceiling])
@@ -889,8 +897,7 @@ class TestCeilingOverlapRules:
 
     async def test_a_component_write_moves_the_whole_light_effect(self, ceiling_device):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Solid(VIOLET)
             await conductor.start(whole, [ceiling])
@@ -910,8 +917,7 @@ class TestCeilingOverlapRules:
 
     async def test_a_moved_effect_keeps_its_simulation(self, ceiling_device):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Counting()
             await conductor.start(whole, [ceiling])
@@ -928,8 +934,7 @@ class TestCeilingOverlapRules:
 
     async def test_stopping_the_light_stops_a_moved_effect(self, ceiling_device):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Solid(VIOLET)
             await conductor.start(whole, [ceiling])
@@ -950,8 +955,7 @@ class TestCeilingOverlapRules:
 
     async def test_removing_the_light_removes_a_moved_effect(self, ceiling_device):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             whole = _Solid(VIOLET)
             await conductor.start(whole, [ceiling])
@@ -969,8 +973,7 @@ class TestCeilingOverlapRules:
         self, ceiling_device
     ):
         ceiling = ceiling_device
-        async with ceiling:
-            await _prepare(ceiling)
+        async with _prepared(ceiling):
             conductor = Conductor()
             pulse = EffectPulse(mode="breathe", period=5.0, cycles=10)
             await conductor.start(pulse, [ceiling])
@@ -998,7 +1001,7 @@ class TestMirrorPowerOffFade:
         128-zone Ceiling needs, at once instead of fading it.
         """
         mirror = mirror_device
-        async with mirror:
+        async with _stopping(mirror):
             await mirror.set_power(True)
             await mirror.set_front_colors(VIOLET)
             await mirror.set_back_colors(GREEN)
