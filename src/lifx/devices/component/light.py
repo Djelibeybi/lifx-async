@@ -732,10 +732,12 @@ class ComponentMatrixLight(MatrixLight):
             if colors is not None
             else None
         )
-        await self._stop_component_effect(component)
+        stopped = await self._stop_component_effect(component)
         async with self._component_operation():
             if await self._power_for_update() == 0:
-                await self._light_component_from_off(component, targets, duration)
+                await self._light_component_from_off(
+                    component, targets, duration, after_effect=stopped
+                )
             else:
                 # Adopt a new observation before selecting restoration colours;
                 # an external change discovered by this read must win too.
@@ -750,9 +752,21 @@ class ComponentMatrixLight(MatrixLight):
         await self._persist_component_state()
 
     async def _light_component_from_off(
-        self, component: str, targets: list[HSBK] | None, duration: float
+        self,
+        component: str,
+        targets: list[HSBK] | None,
+        duration: float,
+        *,
+        after_effect: bool = False,
     ) -> list[HSBK]:
         """Preload one side, darken the other and power on; caller owns the op.
+
+        Args:
+            component: The light component to light
+            targets: Its colors, or None to restore or infer them
+            duration: Transition duration in seconds
+            after_effect: Whether an effect was just stopped on it, which may
+                have been drawing on the whole light
 
         Returns:
             The darkened light component's colours from before
@@ -771,7 +785,9 @@ class ComponentMatrixLight(MatrixLight):
         await self._write_tile(tile, preload)
         # The tile is confirmed even if the subsequent power write fails.
         self._set_stored_colors(component, targets)
-        if not is_dark(other_colours):
+        # What an effect drew on the other side is not a color anyone chose.
+        drawn = after_effect or other in self._animating_components()
+        if not drawn and not is_dark(other_colours):
             self._set_stored_colors(other, other_colours)
         await self._write_power(True, duration)
         return other_colours
@@ -891,15 +907,18 @@ class ComponentMatrixLight(MatrixLight):
             if self._state is None:
                 await self._initialize_state()
             tile = None if on else await self._tile_colors_for_update()
+            # A whole-light effect's colors are not ones anyone chose.
+            chosen = not effect_runner().runs_whole_light(self)
             await self._write_power(level, duration)
             if tile is not None:
                 self._known_tile = dict(enumerate(tile))
                 self._publish_tile(tile)
-                for fields in self._component_fields:
-                    self._set_stored_colors(
-                        fields.name,
-                        [tile[p] for p in self._component_positions(fields.name)],
-                    )
+                if chosen:
+                    for fields in self._component_fields:
+                        self._set_stored_colors(
+                            fields.name,
+                            [tile[p] for p in self._component_positions(fields.name)],
+                        )
         if not on:
             await self._persist_component_state()
 
@@ -913,6 +932,9 @@ class ComponentMatrixLight(MatrixLight):
                 return
             self._observed_positions.clear()
             self._changed_positions.clear()
+            # A whole-light effect can draw with SetColor, which is no color
+            # anyone chose to remember.
+            chosen = not effect_runner().runs_whole_light(self)
             try:
                 await super().set_color(color, duration)
             except BaseException:
@@ -924,9 +946,6 @@ class ComponentMatrixLight(MatrixLight):
                 self._known_tile = dict(enumerate(tile))
             if not self._has_component_state():
                 return
-            # A whole-light effect can draw with SetColor, which is no color
-            # anyone chose to remember.
-            chosen = not effect_runner().runs_whole_light(self)
             for fields in self._component_fields:
                 colours = [color] * len(self._component_positions(fields.name))
                 self._set_component_state(fields.name, colours, stored=chosen)
