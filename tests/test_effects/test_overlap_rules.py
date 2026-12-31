@@ -824,7 +824,17 @@ class TestCeilingOverlapRules:
                 return sock.sendto(*args)
 
             async def set64(*args, **kwargs) -> None:
+                first_write = all(kind != "write" for kind, _ in sent)
                 sent.append(("write", time.monotonic()))
+                if first_write:
+                    # Two more draws, so at least one whole frame falls due
+                    # while the tile is being written.
+                    drawn = len(effect.contexts)
+
+                    async def drew_on() -> bool:
+                        return len(effect.contexts) >= drawn + 2
+
+                    await _eventually(drew_on)
                 await write(*args, **kwargs)
 
             async def copy_frame_buffer(*args, **kwargs) -> None:
@@ -843,11 +853,8 @@ class TestCeilingOverlapRules:
             for _ in range(3):
                 sent.clear()
                 await _eventually(frame_sent)
-                drawn = len(effect.contexts)
                 await ceiling.set_matrix_colors(0, [GREEN] * DOWNLIGHT + [DIM_BLUE])
 
-                # The effect drew on meanwhile, but its frames were held back.
-                assert len(effect.contexts) > drawn
                 kinds = [kind for kind, _ in sent]
                 first = kinds.index("write")
                 assert kinds[first:] == ["write"] * 3
