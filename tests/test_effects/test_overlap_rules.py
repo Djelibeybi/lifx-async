@@ -800,6 +800,63 @@ class TestCeilingOverlapRules:
             assert sent[first - 1][0] == "frame"
             assert sent[first][1] - sent[first - 1][1] >= 0.045
 
+    async def test_no_frame_leaves_while_a_tile_is_written(
+        self, ceiling_device, monkeypatch
+    ):
+        """A frame due during the wait would put the write on its heels again.
+
+        Frames go on streaming, so this reads the packets that really leave.
+        """
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            effect = _Solid(VIOLET)
+            await ceiling.start_effect(effect)
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            sent: list[tuple[str, float]] = []
+            write, copy = ceiling.set64, ceiling.copy_frame_buffer
+            sock = ceiling.animator._socket
+            assert sock is not None
+
+            def sendto(*args) -> int:
+                sent.append(("frame", time.monotonic()))
+                return sock.sendto(*args)
+
+            async def set64(*args, **kwargs) -> None:
+                sent.append(("write", time.monotonic()))
+                await write(*args, **kwargs)
+
+            async def copy_frame_buffer(*args, **kwargs) -> None:
+                sent.append(("write", time.monotonic()))
+                await copy(*args, **kwargs)
+
+            streaming = MagicMock(wraps=sock)
+            streaming.sendto.side_effect = sendto
+            monkeypatch.setattr(ceiling.animator, "_socket", streaming)
+            monkeypatch.setattr(ceiling, "set64", set64)
+            monkeypatch.setattr(ceiling, "copy_frame_buffer", copy_frame_buffer)
+
+            async def frame_sent() -> bool:
+                return bool(sent) and sent[-1][0] == "frame"
+
+            for _ in range(3):
+                sent.clear()
+                await _eventually(frame_sent)
+                drawn = len(effect.contexts)
+                await ceiling.set_matrix_colors(0, [GREEN] * DOWNLIGHT + [DIM_BLUE])
+
+                # The effect drew on meanwhile, but its frames were held back.
+                assert len(effect.contexts) > drawn
+                kinds = [kind for kind, _ in sent]
+                first = kinds.index("write")
+                assert kinds[first:] == ["write"] * 3
+                assert sent[first][1] - sent[first - 1][1] >= 0.045
+
+            # The stream goes on once the tile is written.
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.stop_effect()
+
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device
     ):

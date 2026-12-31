@@ -1121,6 +1121,10 @@ class MatrixLight(PaintTracking, Light):
         across all tiles. Otherwise, automatically handles tiles with >64 zones
         using frame buffer strategy.
 
+        While frames stream to the light, this waits until 50 ms after the last
+        one and holds further frames back until the tile is written: firmware
+        can ignore a tile write that arrives right behind a frame.
+
         Args:
             tile_index: Index of the tile (0-based)
             colors: List of HSBK colors (length must match tile total_zones)
@@ -1152,14 +1156,28 @@ class MatrixLight(PaintTracking, Light):
         # Checked before the first packet, so a rejected tile sends nothing
         self._check_colors(*colors)
 
-        if self._animator is not None:
-            await self._animator._clear_of_last_frame()
+        if self._animator is None:
+            await self._write_matrix_colors(tile_index, tile, colors, duration)
+            return
+        async with self._animator._frames_held_back():
+            await self._write_matrix_colors(tile_index, tile, colors, duration)
 
+    async def _write_matrix_colors(
+        self, tile_index: int, tile: TileInfo, colors: list[HSBK], duration: int
+    ) -> None:
+        """Send one tile's colors, already checked, in as few packets as it takes.
+
+        Args:
+            tile_index: Index of the tile in the chain
+            tile: The tile's geometry
+            colors: One color for every zone of the tile
+            duration: Transition duration in milliseconds
+        """
         # Check if all colors are the same (uint16 wire equality). The shortcut
         # below sends a device-wide SetColor, so it is only safe when the device
         # has a single tile — on a chain it would repaint every other tile too.
         first_color = colors[0]
-        all_same = len(self._device_chain) == 1 and all(
+        all_same = len(self._device_chain or ()) == 1 and all(
             c == first_color for c in colors
         )
 
