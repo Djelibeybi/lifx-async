@@ -271,6 +271,7 @@ class Conductor(OverlapRules):
 
         # Newest wins: stop whatever each participant already runs, with no
         # restore in between, before this effect captures or inherits.
+        kept = self._colors_to_keep(filtered_participants)
         inherited, components = await self._take_over(effect, filtered_participants)
 
         async with self._lock:
@@ -351,6 +352,7 @@ class Conductor(OverlapRules):
                     prestate=prestates[key],
                     task=task,
                 )
+            await self._put_back_colors(kept)
 
     async def stop(self, lights: Sequence[Participant]) -> None:
         """Stop effects and restore light state.
@@ -450,6 +452,7 @@ class Conductor(OverlapRules):
         # here takes no light from anywhere.
         inherited: dict[ParticipantKey, PreState] = {}
         components: TakenComponents = {}
+        kept = self._colors_to_keep(compatible)
         if any(running.effect is effect for running in self._running.values()):
             inherited, components = await self._take_over(effect, compatible)
 
@@ -512,6 +515,7 @@ class Conductor(OverlapRules):
                     prestate=prestates[key],
                     task=task,
                 )
+            await self._put_back_colors(kept)
 
             _LOGGER.debug(
                 {

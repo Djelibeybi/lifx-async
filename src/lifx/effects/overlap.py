@@ -19,8 +19,11 @@ from lifx.devices.component.effect_support import (
     component_positions,
     component_writer,
     other_component,
+    reinstate_stored_colors,
+    stored_colors_snapshot,
     undarkened,
 )
+from lifx.devices.component.light import ComponentMatrixLight
 from lifx.effects.frame_effect import (
     FrameEffect,
     borrowed_writers,
@@ -37,7 +40,7 @@ from lifx.effects.models import (
 from lifx.effects.participants import Member, drawn_members, key_of, resolve
 
 if TYPE_CHECKING:
-    from lifx.devices.component.light import ComponentMatrixLight
+    from lifx.color import HSBK
     from lifx.devices.component.participant import ComponentName
     from lifx.devices.light import Light
     from lifx.effects.base import LIFXEffect
@@ -50,6 +53,9 @@ _LOGGER = logging.getLogger(__name__)
 TakenComponents = dict[
     ParticipantKey, tuple["ComponentMatrixLight", dict["ComponentName", PreState]]
 ]
+
+# The remembered colors to put back on each light, by light component.
+KeptColors = dict["ComponentMatrixLight", dict[str, "list[HSBK] | None"]]
 
 
 def inherit_components(
@@ -281,6 +287,35 @@ class OverlapRules:
         if await self._move_whole_light(light, component) is None:
             await self._remove([(light, None)], restore_state=False)
         return running.prestate
+
+    @classmethod
+    def _colors_to_keep(cls, participants: Sequence[Participant]) -> KeptColors:
+        """Copy the remembered colors of lights that already run an effect.
+
+        A light leaves its old run with no restore, so it still shows what
+        that effect drew. A read before the new effect protects the light
+        would take those for colors someone chose.
+
+        Args:
+            participants: What an effect is about to start on, before it takes
+                over from the effects already there
+
+        Returns:
+            What ``_put_back_colors()`` needs once the new run is registered
+        """
+        kept: KeptColors = {}
+        for participant in participants:
+            light, _ = resolve(participant)
+            if isinstance(light, ComponentMatrixLight) and cls._runs_any(light):
+                stored = stored_colors_snapshot(light)
+                if stored is not None:
+                    kept[light] = stored
+        return kept
+
+    async def _put_back_colors(self, kept: KeptColors) -> None:
+        """Put back what ``_colors_to_keep()`` copied."""
+        for light, stored in kept.items():
+            await reinstate_stored_colors(light, stored)
 
     async def _move_whole_light(
         self, light: ComponentMatrixLight, leaving: ComponentName

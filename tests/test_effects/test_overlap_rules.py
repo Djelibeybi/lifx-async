@@ -970,20 +970,79 @@ class TestCeilingOverlapRules:
             assert ceiling.state.stored_uplight_color == DIM_BLUE
             assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
 
-    async def test_an_effect_lighting_a_component_keeps_the_others_remembered_colors(
-        self, ceiling_device
+    @pytest.mark.parametrize("off_first", [False, True])
+    @pytest.mark.parametrize("whole", ["frames", "set_color", "pulse"])
+    async def test_an_effect_taking_a_component_keeps_the_others_remembered_colors(
+        self, ceiling_device, whole, off_first
     ):
-        """The whole-light effect it moves aside is still drawing on the other."""
+        """The other one still shows what the whole-light effect drew on it."""
         ceiling = ceiling_device
         async with _prepared(ceiling):
-            await ceiling.start_effect(_Solid(VIOLET))
-            await _shows(ceiling, VIOLET, VIOLET)
-            await ceiling.set_power(False)
+            before = await _tile(ceiling)
+            await ceiling.start_effect(
+                _Solid(VIOLET)
+                if whole == "frames"
+                else _SetsColor(VIOLET)
+                if whole == "set_color"
+                else EffectPulse(mode="breathe", period=4, cycles=5, color=AMBER)
+            )
+
+            async def drawing() -> bool:
+                return await _tile(ceiling) != before
+
+            await _eventually(drawing)
+            if off_first:
+                await ceiling.set_power(False)
 
             await ceiling.uplight.start_effect(_Solid(AMBER, power_on=True))
 
             assert await ceiling.get_power() > 0
             assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    @pytest.mark.parametrize("frames", [False, True])
+    async def test_replacing_a_component_effect_keeps_its_remembered_colors(
+        self, ceiling_device, frames
+    ):
+        """The whole-light effect finds the other effect's last frame there."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.downlight.start_effect(_Solid(AMBER))
+            await _shows(ceiling, DIM_BLUE, AMBER)
+
+            await ceiling.start_effect(_Solid(VIOLET) if frames else _SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    async def test_adding_a_component_to_an_effect_keeps_the_others_remembered_colors(
+        self, ceiling_device, emulator_devices
+    ):
+        """As starting one on it does, when a whole-light effect gives way."""
+        ceiling, elsewhere = ceiling_device, emulator_devices[6]
+        async with elsewhere, _prepared(ceiling):
+            conductor = Conductor()
+            effect = _Solid(AMBER)
+            await conductor.start(effect, [elsewhere])
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.set_power(False)
+            effect.power_on = True
+
+            await conductor.add_lights(effect, [ceiling.uplight])
+
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+            await conductor.stop([elsewhere])
+
+    async def test_a_light_with_no_state_yet_takes_over_an_effect(self, ceiling_device):
+        """A second object for the light has no remembered colors to keep."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            second = CeilingLight(ceiling.serial, ceiling.ip, ceiling.port)
+
+            assert Conductor._colors_to_keep([second.uplight]) == {}
 
     async def test_a_refresh_during_an_effect_keeps_remembered_colors(
         self, ceiling_device
