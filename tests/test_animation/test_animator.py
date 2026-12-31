@@ -700,10 +700,11 @@ class TestAnimatorGating:
         hsbk: list[tuple[int, int, int, int]] = [(100, 100, 100, 3500)] * 64
 
         with patch("lifx.animation.animator.time.monotonic") as mock_monotonic:
-            mock_monotonic.side_effect = [1000.0, 1000.0, 1001.6]
+            mock_monotonic.return_value = 1000.0
 
             animator.send_frame(hsbk)
             animator.send_frame(hsbk)  # gate saturated
+            mock_monotonic.return_value = 1001.6
             stats3 = animator.send_frame(hsbk)
 
         assert getattr(stats3, "gated", None) is False

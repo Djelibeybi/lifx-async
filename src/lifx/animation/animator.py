@@ -1200,7 +1200,8 @@ class Animator:
             if i == self._probe_index:
                 self._ack_gate.track(sequence, now)
             self._sequence = (sequence + 1) % 256
-        self._last_frame_at = now
+            # Read after each packet: building and sending a frame takes time.
+            self._last_frame_at = time.monotonic()
 
         end_time = time.perf_counter()
 

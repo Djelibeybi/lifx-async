@@ -820,6 +820,9 @@ class TestCeilingOverlapRules:
             assert sock is not None
 
             def sendto(*args) -> int:
+                # A slow host: the wait counts from the last packet, not from
+                # when the frame was begun.
+                time.sleep(0.005)
                 sent.append(("frame", time.monotonic()))
                 return sock.sendto(*args)
 
