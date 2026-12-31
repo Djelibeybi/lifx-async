@@ -12,17 +12,21 @@ from __future__ import annotations
 import asyncio
 import socket
 import struct
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from lifx.animation.animator import AnimatorStats
 from lifx.color import HSBK
 from lifx.devices.ceiling import CeilingLight
 from lifx.devices.mirror import MirrorLight
 from lifx.effects import EffectPulse
 from lifx.effects.conductor import Conductor
 from lifx.effects.frame_effect import FrameContext, FrameEffect
+from lifx.effects.models import ParticipantKey, PreState
+from lifx.effects.overlap import inherit_components
 from lifx.products import get_product
 from lifx.protocol import packets
 from tests.test_devices import test_component_transitions as transitions
@@ -605,7 +609,7 @@ class TestCeilingOverlapRules:
             assert await _tile(ceiling) == [GREEN] * DOWNLIGHT + [DIM_BLUE]
 
     async def test_components_turned_off_in_one_frame_all_stay_dark(
-        self, ceiling_device
+        self, ceiling_device, monkeypatch
     ):
         """The power-off does not overtake the write that darkened the first.
 
@@ -617,6 +621,9 @@ class TestCeilingOverlapRules:
             await _prepare(ceiling)
             await ceiling.start_effect(_Solid(VIOLET))
             await _shows(ceiling, VIOLET, VIOLET)
+            # No frame leaves between the two calls, however long they take.
+            held_back = MagicMock(return_value=AnimatorStats(0, 0.0))
+            monkeypatch.setattr(ceiling.animator, "_send_slot", held_back)
 
             await ceiling.turn_uplight_off()
             await ceiling.turn_downlight_off()
@@ -652,8 +659,37 @@ class TestCeilingOverlapRules:
             await asyncio.sleep(0.6)
             assert (await _tile(ceiling))[DOWNLIGHT].brightness == 0
 
-    async def test_a_component_its_caller_turned_off_stays_dark(self, ceiling_device):
-        """The caller's change wins over the colors an effect's stop owes."""
+    @pytest.mark.parametrize("stopped_first", [True, False])
+    @pytest.mark.parametrize("color", [VIOLET, DIM_BLUE])
+    async def test_a_component_its_caller_turned_off_stays_dark(
+        self, ceiling_device, color, stopped_first
+    ):
+        """Dark by the caller's choice, even in the color the light had before."""
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.set_power(False)
+            if stopped_first:
+                await ceiling.start_effect(_Solid(VIOLET, power_on=True))
+                await _shows(ceiling, VIOLET, VIOLET)
+                await _powered_on(ceiling)
+                await ceiling.uplight.stop_effect()
+            else:
+                await ceiling.downlight.start_effect(_Solid(VIOLET, power_on=True))
+                await _powered_on(ceiling)
+
+            await ceiling.turn_uplight_on(color)
+            await ceiling.turn_uplight_off()
+            await ceiling.downlight.stop_effect()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            assert (await _tile(ceiling))[DOWNLIGHT].brightness == 0
+
+    async def test_turning_a_dark_component_off_in_a_color_keeps_it_dark(
+        self, ceiling_device
+    ):
+        """Turning off a component a stop left dark is a caller's change too."""
         ceiling = ceiling_device
         async with ceiling:
             await _prepare(ceiling)
@@ -663,14 +699,106 @@ class TestCeilingOverlapRules:
             await _powered_on(ceiling)
             await ceiling.uplight.stop_effect()
 
-            # The same dark color the stop left, but now by the caller's choice
-            await ceiling.turn_uplight_on(VIOLET)
-            await ceiling.turn_uplight_off()
+            await ceiling.turn_uplight_off(DIM_BLUE)
             await ceiling.downlight.stop_effect()
 
             assert await ceiling.get_power() == 0
             await asyncio.sleep(0.6)
             assert (await _tile(ceiling))[DOWNLIGHT].brightness == 0
+
+    @pytest.mark.parametrize("last", ["uplight", "downlight"])
+    async def test_effects_started_in_turn_from_off_restore_the_picture(
+        self, ceiling_device, last
+    ):
+        """The second effect finds its component already dark for the first."""
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.set_power(False)
+            await ceiling.downlight.start_effect(_Solid(RED, power_on=True))
+            await _powered_on(ceiling)
+            # An effect can power on a light that still reports its old power.
+            await ceiling.set_power(True)
+            await ceiling.uplight.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, RED)
+
+            first = "downlight" if last == "uplight" else "uplight"
+            await getattr(ceiling, first).stop_effect()
+            await getattr(ceiling, last).stop_effect()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            assert await _tile(ceiling) == [GREEN] * DOWNLIGHT + [DIM_BLUE]
+
+    async def test_a_whole_light_effect_taking_over_from_off_restores_the_picture(
+        self, ceiling_device
+    ):
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.set_power(False)
+            await ceiling.downlight.start_effect(_Solid(RED, power_on=True))
+            await _powered_on(ceiling)
+            await ceiling.start_effect(_Solid(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+
+            await ceiling.stop_effect()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            assert await _tile(ceiling) == [GREEN] * DOWNLIGHT + [DIM_BLUE]
+
+    async def test_a_takeover_without_a_captured_tile_inherits_none(
+        self, ceiling_device
+    ):
+        """A tile that could not be read is not made up from one component's."""
+        async with ceiling_device as ceiling:
+            uplight = PreState(power=False, color=RED, tile_colors=[[GREEN] * 128])
+            prestates: dict[ParticipantKey, PreState] = {
+                ceiling.serial: PreState(power=True, color=RED)
+            }
+
+            inherit_components(
+                prestates, {ceiling.serial: (ceiling, {"uplight": uplight})}
+            )
+
+            assert prestates[ceiling.serial].tile_colors is None
+            assert prestates[ceiling.serial].power is False
+
+    async def test_a_tile_write_keeps_clear_of_the_last_frame(
+        self, ceiling_device, monkeypatch
+    ):
+        """Firmware acknowledges but ignores a write on the heels of a frame.
+
+        The emulator does not, so this checks when each packet leaves.
+        """
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            sent: list[tuple[str, float]] = []
+            deliver, write = ceiling.animator._send_slot, ceiling.set64
+
+            def frame(*args, **kwargs):
+                sent.append(("frame", time.monotonic()))
+                return deliver(*args, **kwargs)
+
+            async def set64(*args, **kwargs) -> None:
+                sent.append(("write", time.monotonic()))
+                await write(*args, **kwargs)
+
+            monkeypatch.setattr(ceiling.animator, "_send_slot", frame)
+            monkeypatch.setattr(ceiling, "set64", set64)
+            effect = _Solid(RED)
+            await ceiling.downlight.start_effect(effect)
+            await _shows(ceiling, DIM_BLUE, RED)
+            drawn = len(sent)
+            while len(sent) == drawn:
+                await asyncio.sleep(0)
+            await ceiling.set_downlight_colors(GREEN)
+
+            first = [kind for kind, _ in sent].index("write")
+            assert sent[first - 1][0] == "frame"
+            assert sent[first][1] - sent[first - 1][1] >= 0.045
 
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device

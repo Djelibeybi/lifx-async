@@ -1152,6 +1152,9 @@ class MatrixLight(PaintTracking, Light):
         # Checked before the first packet, so a rejected tile sends nothing
         self._check_colors(*colors)
 
+        if self._animator is not None:
+            await self._animator._clear_of_last_frame()
+
         # Check if all colors are the same (uint16 wire equality). The shortcut
         # below sends a device-wide SetColor, so it is only safe when the device
         # has a single tile — on a chain it would repaint every other tile too.

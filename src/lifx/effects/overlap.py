@@ -19,6 +19,7 @@ from lifx.devices.component.effect_support import (
     component_positions,
     component_writer,
     other_component,
+    undarkened,
 )
 from lifx.effects.frame_effect import (
     FrameEffect,
@@ -77,23 +78,25 @@ def inherit_components(
             if prestate.tile_colors
             for position in component_positions(light, component)
         }
-        tile_colors = (
-            [
-                [
-                    owners[position][position] if position in owners else colour
-                    for position, colour in enumerate(captured.tile_colors[0])
-                ],
-                *captured.tile_colors[1:],
+        power = captured.power and all(p.power for p in parts.values())
+        tile_colors = None
+        if captured.tile_colors:
+            tile = [
+                owners[position][position] if position in owners else colour
+                for position, colour in enumerate(captured.tile_colors[0])
             ]
-            if captured.tile_colors
-            else None
-        )
+            if not power:
+                # The first effect turned the light on for one light component
+                # and darkened the other; the light goes back off with the
+                # picture it had.
+                tile = undarkened(light, tile)
+            tile_colors = [tile, *captured.tile_colors[1:]]
         stored = captured.stored_colors
         taken: dict[str, PreState] = {
             name: prestate for name, prestate in parts.items()
         }
         prestates[key] = PreState(
-            power=captured.power and all(p.power for p in parts.values()),
+            power=power,
             color=captured.color,
             zone_colors=captured.zone_colors,
             tile_colors=tile_colors,

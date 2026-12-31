@@ -33,6 +33,7 @@ Example:
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import time
 import warnings
@@ -68,6 +69,10 @@ if TYPE_CHECKING:
     from lifx.devices.light import Light
     from lifx.devices.matrix import MatrixLight
     from lifx.devices.multizone import MultiZoneLight
+
+#: Seconds between a frame and a tile write sent after it. Firmware takes frames
+#: this far apart, and in testing ignored no write sent 20 ms or more after one.
+_FRAME_CLEARANCE = 0.05
 
 
 @dataclass(frozen=True)
@@ -434,6 +439,7 @@ class Animator:
         self._addr: SocketAddress | None = None
         self._socket: socket.socket | None = None
         self._ack_gate = AckGate()
+        self._last_frame_at: float | None = None
         self._geometry: _Geometry | None = None
         self._device: Light | None = None
         # Light component slots: the open writers, each slot's latest frame,
@@ -1190,6 +1196,7 @@ class Animator:
             if i == self._probe_index:
                 self._ack_gate.track(sequence, now)
             self._sequence = (sequence + 1) % 256
+        self._last_frame_at = now
 
         end_time = time.perf_counter()
 
@@ -1198,6 +1205,17 @@ class Animator:
             total_time_ms=(end_time - start_time) * 1000,
             acks_outstanding=self._ack_gate.outstanding_count,
         )
+
+    async def _clear_of_last_frame(self) -> None:
+        """Wait until a tile write no longer follows on the heels of a frame.
+
+        Matrix firmware can acknowledge a tile write that arrives within about
+        12 ms of a frame and still not show it.
+        """
+        if self._last_frame_at is not None:
+            wait = self._last_frame_at + _FRAME_CLEARANCE - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
 
     def _follow(self, ip: str, port: int) -> None:
         """Send every later frame to a new endpoint; see `Device.update_address`.

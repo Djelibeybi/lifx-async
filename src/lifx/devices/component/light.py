@@ -10,7 +10,7 @@ colours remembered for the next turn-on.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -110,10 +110,15 @@ class ComponentMatrixLight(MatrixLight):
         # Light components whose stored colours were deliberately reset to
         # None, so the next save removes them from the state file too.
         self._unset_stored: set[str] = set()
-        # Light components an effect's restore darkened while the light stayed
-        # on for the other: the dark colours left on the tile, and the colours
-        # from before the effect. Forgotten when the light is next powered on.
+        # Light components darkened for an effect on a light that was off, by
+        # the turn-on of the other light component or by a restore while the
+        # light stayed on for the other: the dark colours left on the tile,
+        # and the colours from before the effect. Forgotten when the light is
+        # next powered on, or its caller changes the light component.
         self._left_dark: dict[str, tuple[list[HSBK | None], list[HSBK]]] = {}
+        # Whether this object has powered the light off since it last powered
+        # it on: an effect can power on a light that is already coming on.
+        self._powered_off = False
 
     def _component_positions(self, component: str) -> tuple[int, ...]:
         """Return buffer positions in the device's public colour order."""
@@ -277,6 +282,10 @@ class ComponentMatrixLight(MatrixLight):
             if before is not None
             else None
         )
+        if before is not None:
+            # An effect that started after another one turned the light on
+            # captured this light component already darkened.
+            before = self._undarkened(before)
         if was_on and colours is not None and not is_dark(colours):
             await self._set_component_colors(component, colours, 0.0)
         elif not was_on or colours is not None:
@@ -303,12 +312,12 @@ class ComponentMatrixLight(MatrixLight):
         light that may still be lit would flash.
 
         Turning on only the light component for its effect darkened the other
-        one. While the other light component still holds exactly those
-        darkened colours and draws no effect, its earlier colours go back
-        too, so a whole-light power-on shows both light components as they
-        were. So do those of one whose own effect was stopped earlier, while
-        the light had to stay on. A darkened light component whose caller
-        changed it since keeps that change.
+        one, and a restore darkens a light component while the light has to
+        stay on for the other. While the other light component still holds
+        exactly the colours that left, and draws no effect, its earlier
+        colours go back too, so a whole-light power-on shows both light
+        components as they were. One whose caller changed it since keeps that
+        change (`_left_dark`).
 
         Args:
             component: The light component the effect drew on
@@ -336,18 +345,29 @@ class ComponentMatrixLight(MatrixLight):
             tile = await self._tile_colors_for_update()
             for position in positions:
                 tile[position] = before[position]
-            other = self._other_component(component)
-            other_positions = self._component_positions(other)
-            shown = [tile[p] for p in other_positions]
-            earlier = [before[p] for p in other_positions]
-            darkened = [self._unlit(colour) for colour in earlier]
-            left_dark, own_earlier = self._left_dark.get(other, (darkened, earlier))
-            if shown == left_dark:
-                darkened, earlier = shown, own_earlier
-            if other not in self._animating_components() and shown == darkened:
-                for position, colour in zip(other_positions, earlier):
-                    tile[position] = colour
+            tile = self._undarkened(tile, leave=self._animating_components())
             await self._write_tile(tile, 0.0)
+
+    def _undarkened(
+        self, tile: list[HSBK], *, leave: Collection[str] = ()
+    ) -> list[HSBK]:
+        """Undo in a tile the darkening done for effects.
+
+        Args:
+            tile: The whole tile, in buffer order
+            leave: Light components to leave as they are
+
+        Returns:
+            A copy in which each light component that shows exactly the dark
+            colours an effect left has its colours from before that effect
+        """
+        tile = list(tile)
+        for component, (dark, earlier) in self._left_dark.items():
+            positions = self._component_positions(component)
+            if component not in leave and [tile[p] for p in positions] == dark:
+                for position, colour in zip(positions, earlier):
+                    tile[position] = colour
+        return tile
 
     async def _power_on_component(self, component: str, duration: float) -> None:
         """Turn on only one light component of a light that is off.
@@ -362,7 +382,13 @@ class ComponentMatrixLight(MatrixLight):
         """
         async with self._component_operation():
             if await self._power_for_update() == 0:
-                await self._light_component_from_off(component, None, duration)
+                other = self._other_component(component)
+                colours = await self._light_component_from_off(
+                    component, None, duration
+                )
+                # An effect that starts on the other one next finds it dark,
+                # so remember what the light showed when it was off.
+                self._left_dark = {other: ([self._unlit(c) for c in colours], colours)}
         await self._persist_component_state()
 
     async def _save_state_to_file(self) -> None:
@@ -616,8 +642,9 @@ class ComponentMatrixLight(MatrixLight):
         )
         self._observed_positions.clear()
         self._changed_positions.clear()
-        if on:
+        if on and self._powered_off:
             self._left_dark.clear()
+        self._powered_off = not on
         if self._state is not None:
             self._state.power = _POWER_ON if on else 0
             self._update_component_flags()
@@ -724,8 +751,12 @@ class ComponentMatrixLight(MatrixLight):
 
     async def _light_component_from_off(
         self, component: str, targets: list[HSBK] | None, duration: float
-    ) -> None:
-        """Preload one side, darken the other and power on; caller owns the op."""
+    ) -> list[HSBK]:
+        """Preload one side, darken the other and power on; caller owns the op.
+
+        Returns:
+            The darkened light component's colours from before
+        """
         tile = await self._tile_colors_for_update()
         if targets is None:
             targets = await self._determine_component_brightness(component, tile)
@@ -743,6 +774,7 @@ class ComponentMatrixLight(MatrixLight):
         if not is_dark(other_colours):
             self._set_stored_colors(other, other_colours)
         await self._write_power(True, duration)
+        return other_colours
 
     @staticmethod
     def _unlit(colour: HSBK) -> HSBK:

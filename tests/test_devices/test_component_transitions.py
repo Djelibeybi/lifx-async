@@ -158,6 +158,8 @@ def build_rig(product: int, monkeypatch: pytest.MonkeyPatch) -> Rig:
     """Wire a real Ceiling or Mirror object to an in-memory tile peer."""
     clock = [100.0]
     monkeypatch.setattr("lifx.devices.component.state.time.monotonic", lambda: clock[0])
+    # The event loop runs on this frozen clock too, so no wait on it would end.
+    monkeypatch.setattr("lifx.animation.animator._FRAME_CLEARANCE", 0)
     width, height = (4, 13) if product == 267 else (16, 8) if product == 201 else (8, 8)
     colours = [RED] * (width * height)
     tile = TileInfo(0, 0, 0, 0, 0, 0, width, height, 2, 1, product, 0, 1, 0, 4)
