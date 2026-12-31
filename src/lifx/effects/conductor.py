@@ -333,7 +333,12 @@ class Conductor(OverlapRules):
                 await self._power_on_components(effect, filtered_participants)
                 animators = await self._create_animators(effect, filtered_participants)
                 lend_writers(effect, animators)
-                await effect.async_setup(setup)
+                try:
+                    await effect.async_setup(setup)
+                except BaseException:
+                    # As in _create_animators(): the run never starts.
+                    effect.close_animators()
+                    raise
 
             # Create background task for the effect
             task = asyncio.create_task(self._run_effect_with_cleanup(effect, lights))
@@ -857,29 +862,36 @@ class Conductor(OverlapRules):
         duration_ms = int(1500 / effect.fps)
         writers: list[AnimatorWriter] = []
 
-        for participant in participants:
-            if isinstance(participant, LightComponent):
-                writers.append(
-                    await component_writer(
-                        participant.light, participant.name, duration_ms
-                    )
-                )
-                continue
-            rings = ring_names(participant)
-            if rings:
-                # A whole-light Mirror effect draws each ring through a writer
-                light = cast("ComponentMatrixLight", participant)
-                for ring in rings:
+        try:
+            for participant in participants:
+                if isinstance(participant, LightComponent):
                     writers.append(
                         await component_writer(
-                            light, ring, duration_ms, whole_light=True
+                            participant.light, participant.name, duration_ms
                         )
                     )
-                continue
-            # start() and add_lights() already applied the Thread guard, and
-            # left serialized lights out of effects that stream frames.
-            animator = await participant.animator._prepare_geometry()
-            writers.append(animator._writer(duration_ms=duration_ms))
+                    continue
+                rings = ring_names(participant)
+                if rings:
+                    # A whole-light Mirror effect draws each ring through a writer
+                    light = cast("ComponentMatrixLight", participant)
+                    for ring in rings:
+                        writers.append(
+                            await component_writer(
+                                light, ring, duration_ms, whole_light=True
+                            )
+                        )
+                    continue
+                # start() and add_lights() already applied the Thread guard, and
+                # left serialized lights out of effects that stream frames.
+                animator = await participant.animator._prepare_geometry()
+                writers.append(animator._writer(duration_ms=duration_ms))
+        except BaseException:
+            # The run never starts, so a light component's writer left open
+            # would hold its cells for good.
+            for writer in writers:
+                writer.close()
+            raise
 
         return writers
 

@@ -15,7 +15,7 @@ import struct
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -28,6 +28,7 @@ from lifx.effects.conductor import Conductor
 from lifx.effects.frame_effect import FrameContext, FrameEffect
 from lifx.effects.models import ParticipantKey, PreState
 from lifx.effects.overlap import inherit_components
+from lifx.exceptions import LifxTimeoutError
 from lifx.products import get_product
 from lifx.protocol import packets
 from tests.test_devices import test_component_transitions as transitions
@@ -918,6 +919,45 @@ class TestCeilingOverlapRules:
 
             assert ceiling.state.stored_uplight_color == DIM_BLUE
             assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    async def test_a_start_cancelled_part_way_leaves_no_component_held(
+        self, ceiling_device, monkeypatch
+    ):
+        """A held component's writes go to frames that nothing sends."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            borrow = ceiling._component_writer
+
+            async def cancelled_on_the_downlight(component: str, *args, **kwargs):
+                if component == "downlight":
+                    raise asyncio.CancelledError
+                return await borrow(component, *args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(
+                    ceiling, "_component_writer", cancelled_on_the_downlight
+                )
+                with pytest.raises(asyncio.CancelledError):
+                    await Conductor().start(
+                        _Solid(VIOLET), [ceiling.uplight, ceiling.downlight]
+                    )
+
+            await ceiling.set_uplight_color(AMBER)
+            await _shows(ceiling, AMBER, GREEN)
+
+    async def test_an_effect_that_fails_to_set_up_leaves_no_component_held(
+        self, ceiling_device, monkeypatch
+    ):
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            effect = _Solid(VIOLET)
+            failing = AsyncMock(side_effect=LifxTimeoutError("no answer"))
+            monkeypatch.setattr(effect, "async_setup", failing)
+            with pytest.raises(LifxTimeoutError):
+                await ceiling.uplight.start_effect(effect)
+
+            await ceiling.set_uplight_color(AMBER)
+            await _shows(ceiling, AMBER, GREEN)
 
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device
