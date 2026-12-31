@@ -2,6 +2,29 @@
 
 <!-- version list -->
 
+## v8.1.10 (2026-12-31)
+
+### Bug Fixes
+
+- **devices**: Keep remembered colors when powering off an effect
+  ([`24dbef7`](https://github.com/Djelibeybi/lifx-async/commit/24dbef733c1c87130a6d6609f842330342c03665))
+
+- **devices**: Keep remembered colors while an effect draws
+  ([`c1a3bdc`](https://github.com/Djelibeybi/lifx-async/commit/c1a3bdc4523bfdfbf18acd9d15eb9f83f7087357))
+
+- **effects**: Keep remembered colors when a takeover fails
+  ([`8742f46`](https://github.com/Djelibeybi/lifx-async/commit/8742f4614c65622de11dc9586f5c2794ede0aa49))
+
+- **effects**: Keep remembered colors when an effect replaces another
+  ([`1a6ca8c`](https://github.com/Djelibeybi/lifx-async/commit/1a6ca8c5fb37b1759102c2f507caee24c1811b5b))
+
+- **effects**: Let colors chosen during a takeover win
+  ([`f4be448`](https://github.com/Djelibeybi/lifx-async/commit/f4be448d218309644553c889ac4b0260958ff594))
+
+- **effects**: Release components when an effect fails to start
+  ([`21557b2`](https://github.com/Djelibeybi/lifx-async/commit/21557b21c5e43b65995f585172e63779fdf02d8c))
+
+
 ## v8.1.9 (2026-12-31)
 
 ### Bug Fixes
