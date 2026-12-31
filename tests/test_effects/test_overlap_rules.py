@@ -652,6 +652,26 @@ class TestCeilingOverlapRules:
             await asyncio.sleep(0.6)
             assert (await _tile(ceiling))[DOWNLIGHT].brightness == 0
 
+    async def test_a_component_its_caller_turned_off_stays_dark(self, ceiling_device):
+        """The caller's change wins over the colors an effect's stop owes."""
+        ceiling = ceiling_device
+        async with ceiling:
+            await _prepare(ceiling)
+            await ceiling.set_power(False)
+            await ceiling.start_effect(_Solid(VIOLET, power_on=True))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await _powered_on(ceiling)
+            await ceiling.uplight.stop_effect()
+
+            # The same dark color the stop left, but now by the caller's choice
+            await ceiling.turn_uplight_on(VIOLET)
+            await ceiling.turn_uplight_off()
+            await ceiling.downlight.stop_effect()
+
+            assert await ceiling.get_power() == 0
+            await asyncio.sleep(0.6)
+            assert (await _tile(ceiling))[DOWNLIGHT].brightness == 0
+
     async def test_stopping_a_component_leaves_the_whole_light_effect_on_the_other(
         self, ceiling_device
     ):
@@ -770,3 +790,40 @@ class TestCeilingOverlapRules:
             assert conductor.effect(ceiling.uplight) is None
 
             await ceiling.stop_effect()
+
+
+@pytest.mark.emulator
+class TestMirrorPowerOffFade:
+    async def test_turning_the_last_component_off_does_not_cut_a_fade_short(
+        self, mirror_device
+    ):
+        """The other component goes on fading while the power fades off.
+
+        On a Mirror because the emulator applies a frame buffer copy, which a
+        128-zone Ceiling needs, at once instead of fading it.
+        """
+        mirror = mirror_device
+        async with mirror:
+            await mirror.set_power(True)
+            await mirror.set_front_colors(VIOLET)
+            await mirror.set_back_colors(GREEN)
+            await asyncio.sleep(0.6)  # let the pending write settle
+            front = mirror._component_positions("front")
+
+            async def front_brightness() -> float:
+                tile = (await mirror.get_all_tile_colors())[0]
+                return max(tile[position].brightness for position in front)
+
+            effect = _Solid(RED)
+            await mirror.back.start_effect(effect)
+            await asyncio.wait_for(effect.drawn.wait(), 5)
+
+            await mirror.turn_front_off(duration=2.0)
+            await asyncio.sleep(0.4)
+            await mirror.turn_back_off(duration=2.0)
+            await asyncio.sleep(0.15)
+            assert await front_brightness() > 0.1
+
+            await asyncio.sleep(2.2)
+            assert await mirror.get_power() == 0
+            assert await front_brightness() == 0

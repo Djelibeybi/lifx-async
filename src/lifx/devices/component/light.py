@@ -686,6 +686,7 @@ class ComponentMatrixLight(MatrixLight):
         for position, colour in zip(self._component_positions(component), targets):
             tile[position] = colour
         await self._write_tile(tile, duration)
+        self._left_dark.pop(component, None)
         self._set_stored_colors(component, targets)
 
     async def _turn_component_on(
@@ -790,8 +791,9 @@ class ComponentMatrixLight(MatrixLight):
             if other_dark:
                 if stopped:
                     # The effect's next frame would have carried the other's
-                    # latest change. It never comes, so send it here.
-                    await self._write_tile(tile, 0.0)
+                    # latest change. It never comes, so send it here, over the
+                    # power fade's time so no running fade is cut short.
+                    await self._write_tile(tile, duration)
                 await self._write_power(False, duration)
                 # Turning the last lit component off is a component write even
                 # though only the whole light's power goes out.
@@ -811,6 +813,9 @@ class ComponentMatrixLight(MatrixLight):
                 for position, colour in zip(positions, dark_source or stored):
                     tile[position] = self._unlit(colour)
                 await self._write_tile(tile, duration)
+            # A caller's change outlives what an earlier effect's stop owes. A
+            # stop that brought us here records its own debt afterwards.
+            self._left_dark.pop(component, None)
             self._set_stored_colors(component, stored)
         await self._persist_component_state()
 
