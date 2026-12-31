@@ -269,9 +269,24 @@ class Conductor(OverlapRules):
             for participant in filtered_participants:
                 resolve(participant)[0]._clear_paint_record()
 
+        async with self._keeping_colors(filtered_participants):
+            await self._take_over_and_start(effect, filtered_participants, supplied)
+
+    async def _take_over_and_start(
+        self,
+        effect: LIFXEffect,
+        filtered_participants: list[Participant],
+        supplied: Mapping[ParticipantKey, PreState],
+    ) -> None:
+        """Start an effect on compatible participants, over what they run.
+
+        Args:
+            effect: The effect instance to execute
+            filtered_participants: The compatible lights and light components
+            supplied: Prior states by participant key; see ``_start()``
+        """
         # Newest wins: stop whatever each participant already runs, with no
         # restore in between, before this effect captures or inherits.
-        kept = self._colors_to_keep(filtered_participants)
         inherited, components = await self._take_over(effect, filtered_participants)
 
         async with self._lock:
@@ -352,7 +367,6 @@ class Conductor(OverlapRules):
                     prestate=prestates[key],
                     task=task,
                 )
-            await self._put_back_colors(kept)
 
     async def stop(self, lights: Sequence[Participant]) -> None:
         """Stop effects and restore light state.
@@ -447,12 +461,23 @@ class Conductor(OverlapRules):
         if not compatible:
             return
 
+        async with self._keeping_colors(compatible):
+            await self._take_over_and_add(effect, compatible)
+
+    async def _take_over_and_add(
+        self, effect: LIFXEffect, compatible: list[Participant]
+    ) -> None:
+        """Add compatible participants to an effect, over what they run.
+
+        Args:
+            effect: The effect to add them to
+            compatible: The compatible lights and light components
+        """
         # Newest wins, as in start(): a light running another effect leaves
         # that run with no restore in between. An effect that is not running
         # here takes no light from anywhere.
         inherited: dict[ParticipantKey, PreState] = {}
         components: TakenComponents = {}
-        kept = self._colors_to_keep(compatible)
         if any(running.effect is effect for running in self._running.values()):
             inherited, components = await self._take_over(effect, compatible)
 
@@ -515,7 +540,6 @@ class Conductor(OverlapRules):
                     prestate=prestates[key],
                     task=task,
                 )
-            await self._put_back_colors(kept)
 
             _LOGGER.debug(
                 {

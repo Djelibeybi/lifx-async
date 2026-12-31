@@ -1034,6 +1034,41 @@ class TestCeilingOverlapRules:
             assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
             await conductor.stop([elsewhere])
 
+    @pytest.mark.parametrize("error", [LifxTimeoutError, asyncio.CancelledError])
+    @pytest.mark.parametrize("step", ["_create_animators", "async_setup", "add_lights"])
+    async def test_a_failed_takeover_keeps_remembered_colors(
+        self, ceiling_device, emulator_devices, monkeypatch, step, error
+    ):
+        """The old effect is gone by then, leaving its colors on the light."""
+        ceiling, elsewhere = ceiling_device, emulator_devices[6]
+        async with elsewhere, _prepared(ceiling):
+            conductor = Conductor()
+            effect = _Solid(AMBER, power_on=True)
+            if step == "add_lights":
+                await conductor.start(effect, [elsewhere])
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.set_power(False)
+
+            failing = AsyncMock(side_effect=error("no answer"))
+            on = effect if step == "async_setup" else conductor
+            name = "_create_animators" if step == "add_lights" else step
+            with monkeypatch.context() as patched:
+                patched.setattr(on, name, failing)
+                with pytest.raises(error):
+                    if step == "add_lights":
+                        await conductor.add_lights(effect, [ceiling.uplight])
+                    else:
+                        await conductor.start(effect, [ceiling.uplight])
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+            # Nor does reading back what the old effect left there change them.
+            await ceiling.refresh_state()
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+            await conductor.stop([elsewhere])
+
     async def test_a_light_with_no_state_yet_takes_over_an_effect(self, ceiling_device):
         """A second object for the light has no remembered colors to keep."""
         ceiling = ceiling_device
@@ -1042,7 +1077,10 @@ class TestCeilingOverlapRules:
             await _shows(ceiling, VIOLET, VIOLET)
             second = CeilingLight(ceiling.serial, ceiling.ip, ceiling.port)
 
-            assert Conductor._colors_to_keep([second.uplight]) == {}
+            async with Conductor._keeping_colors([second.uplight]):
+                pass
+
+            assert second._stored_colors_snapshot() is None
 
     async def test_a_refresh_during_an_effect_keeps_remembered_colors(
         self, ceiling_device
