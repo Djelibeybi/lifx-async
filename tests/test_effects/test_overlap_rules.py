@@ -14,7 +14,7 @@ import socket
 import struct
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1068,6 +1068,65 @@ class TestCeilingOverlapRules:
             assert ceiling.state.stored_uplight_color == DIM_BLUE
             assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
             await conductor.stop([elsewhere])
+
+    @pytest.mark.parametrize("fails", [False, True])
+    @pytest.mark.parametrize(
+        ("write", "remembered"),
+        [
+            (lambda c: c.set_downlight_colors(AMBER), AMBER),
+            (lambda c: c.turn_downlight_on(AMBER), AMBER),
+            (lambda c: c.turn_downlight_off(AMBER), AMBER),
+            (lambda c: c.set_color(AMBER), AMBER),
+            # Naming no color chooses none: what shows is the old effect's.
+            (lambda c: c.turn_downlight_off(), GREEN),
+        ],
+        ids=["set", "on", "off", "whole light", "off, no color"],
+    )
+    async def test_a_color_chosen_during_a_takeover_is_remembered(
+        self, ceiling_device, monkeypatch, write, remembered, fails
+    ):
+        """It is newer than the colors kept from before the takeover."""
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            effect = _Solid(AMBER)
+            waiting, go = asyncio.Event(), asyncio.Event()
+
+            async def slow_setup(_participants: object) -> None:
+                waiting.set()
+                await go.wait()
+                if fails:
+                    raise LifxTimeoutError("no answer")
+
+            monkeypatch.setattr(effect, "async_setup", slow_setup)
+            start = asyncio.create_task(ceiling.uplight.start_effect(effect))
+            await asyncio.wait_for(waiting.wait(), 5)
+            await write(ceiling)
+            go.set()
+            with pytest.raises(LifxTimeoutError) if fails else nullcontext():
+                await start
+
+            assert ceiling.state.stored_downlight_colors == [remembered] * DOWNLIGHT
+
+    async def test_a_color_chosen_from_off_during_a_takeover_is_remembered(
+        self, ceiling_device, monkeypatch
+    ):
+        ceiling = ceiling_device
+        async with _prepared(ceiling):
+            await ceiling.start_effect(_SetsColor(VIOLET))
+            await _shows(ceiling, VIOLET, VIOLET)
+            await ceiling.set_power(False)
+            effect = _Solid(AMBER)
+
+            async def setup(_participants: object) -> None:
+                await ceiling.turn_downlight_on(AMBER)
+
+            monkeypatch.setattr(effect, "async_setup", setup)
+            await ceiling.uplight.start_effect(effect)
+
+            assert ceiling.state.stored_uplight_color == DIM_BLUE
+            assert ceiling.state.stored_downlight_colors == [AMBER] * DOWNLIGHT
 
     async def test_a_light_with_no_state_yet_takes_over_an_effect(self, ceiling_device):
         """A second object for the light has no remembered colors to keep."""

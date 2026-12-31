@@ -12,11 +12,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from lifx.devices.component.effect_support import (
+    color_choices,
     component_positions,
     component_writer,
     other_component,
@@ -296,24 +297,27 @@ class OverlapRules:
         A light leaves its old run with no restore, so it still shows what
         that effect drew. A read before the new effect protects the light
         would take those for colors someone chose, so the ones from before
-        the takeover are put back after it, whether or not it succeeds.
+        the takeover are put back after it, whether or not it succeeds. A
+        light component its caller gives new colors meanwhile keeps those.
 
         Args:
             participants: What an effect is about to start on, before it takes
                 over from the effects already there
         """
-        kept: dict[ComponentMatrixLight, dict[str, list[HSBK] | None]] = {}
+        kept: list[
+            tuple[ComponentMatrixLight, dict[str, list[HSBK] | None], Mapping[str, int]]
+        ] = []
         for participant in participants:
             light, _ = resolve(participant)
             if isinstance(light, ComponentMatrixLight) and cls._runs_any(light):
                 stored = stored_colors_snapshot(light)
                 if stored is not None:
-                    kept[light] = stored
+                    kept.append((light, stored, color_choices(light)))
         try:
             yield
         finally:
-            for light, stored in kept.items():
-                await reinstate_stored_colors(light, stored)
+            for light, stored, choices in kept:
+                await reinstate_stored_colors(light, stored, choices)
 
     async def _move_whole_light(
         self, light: ComponentMatrixLight, leaving: ComponentName

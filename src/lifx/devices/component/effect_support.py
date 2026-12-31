@@ -7,6 +7,7 @@ light's internals. They are not part of the public device API.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -72,11 +73,26 @@ def stored_colors_snapshot(
     return light._stored_colors_snapshot()
 
 
+def color_choices(light: ComponentMatrixLight) -> Mapping[str, int]:
+    """How many times each light component was given colors by name so far."""
+    return light._color_choices.copy()
+
+
 async def reinstate_stored_colors(
-    light: ComponentMatrixLight, snapshot: dict[str, list[HSBK] | None]
+    light: ComponentMatrixLight,
+    snapshot: dict[str, list[HSBK] | None],
+    choices: Mapping[str, int] | None = None,
 ) -> None:
-    """Put back stored colours copied before a whole-light software effect."""
-    await light._reinstate_stored_colors(snapshot)
+    """Put back stored colours copied before a software effect.
+
+    Args:
+        light: The light to put them back on
+        snapshot: Both light components' stored colours
+        choices: ``color_choices()`` from when the snapshot was taken, so a
+            light component with a newer choice keeps it, or None to put back
+            both regardless
+    """
+    await light._reinstate_stored_colors(snapshot, choices)
 
 
 def undarkened(light: ComponentMatrixLight, tile: list[HSBK]) -> list[HSBK]:
