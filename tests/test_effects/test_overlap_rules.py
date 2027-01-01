@@ -1389,6 +1389,37 @@ class TestLevelsOnComponents:
                 for part in (first, second)
             ] == [0.9, 0.2]
 
+    async def test_a_moved_colorloop_fades_on_from_what_it_wrote(
+        self, ceiling_device, effect_clock: EffectClock
+    ) -> None:
+        """It writes again at once on the light component it moved onto."""
+        conductor = Conductor()
+        async with _prepared(ceiling_device) as ceiling:
+            await conductor.start(
+                EffectColorloop(period=60, change=60, brightness=0.8), [ceiling]
+            )
+            for _ in range(200):
+                if conductor.get_last_frame(ceiling):
+                    break
+                await asyncio.sleep(0.01)
+            effect_clock.advance(9.9)
+            await asyncio.sleep(0.1)
+            before = conductor.get_last_frame(ceiling)
+            assert before is not None
+
+            await conductor.start(_Solid(WHITE), [ceiling.uplight])
+            await conductor.stop([ceiling.uplight])
+            for _ in range(200):
+                moved = conductor.get_last_frame(ceiling.downlight)
+                if moved:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert moved is not None
+            assert moved[0].brightness == pytest.approx(before[0].brightness, abs=0.01)
+            assert moved[0].hue == pytest.approx(before[0].hue, abs=1)
+            await conductor.stop([ceiling.downlight])
+
     async def test_components_restore_at_their_own_levels(self, ceiling_device) -> None:
         """Stored colors follow, so turning one back on shows the same."""
         conductor = Conductor()

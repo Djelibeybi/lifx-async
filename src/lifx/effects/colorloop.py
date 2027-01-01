@@ -11,7 +11,7 @@ import logging
 import math
 import random
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from lifx.animation.animator import AnimatorWriter
 from lifx.color import HSBK
@@ -22,11 +22,14 @@ from lifx.effects.const import MIN_VISIBLE_BRIGHTNESS
 from lifx.effects.frame_effect import (
     FrameContext,
     FrameEffect,
+    keys_of,
 )
 from lifx.effects.level import Level, scale_colors, scale_frame
+from lifx.effects.models import participant_key
 
 if TYPE_CHECKING:
     from lifx.devices.light import Light
+    from lifx.effects.models import ParticipantKey
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +58,51 @@ class _Schedule:
     color_from: float = 0.0
     color_to: float = 0.0
     resumes: bool = False
+
+
+@dataclasses.dataclass
+class _Written:
+    """The transition a participant's last send has the light run.
+
+    Attributes:
+        start: The color the light showed as it was sent
+        end: The color sent
+        pixels: The number of pixels in the participant's frame
+        sent_at: Elapsed seconds at which it was sent
+        duration: Seconds the light takes to reach ``end``
+    """
+
+    start: HSBK
+    end: HSBK
+    pixels: int
+    sent_at: float = 0.0
+    duration: float = 0.0
+
+    def at(self, elapsed_s: float) -> HSBK:
+        """The color the light shows at a moment."""
+        if elapsed_s >= self.sent_at + self.duration:
+            return self.end
+        progress = max(0.0, (elapsed_s - self.sent_at) / self.duration)
+        return _between(self.start, self.end, progress)
+
+
+@dataclasses.dataclass
+class _Staged:
+    """A frame left in a slot for another effect's frames to carry.
+
+    Attributes:
+        tiles_sent: The Animator's count of sent frames when it was staged
+        drawn: The effect's own colors, if any were kept, and their level
+        level: The level the frame was scaled by
+        version: The version of the participant's level
+        staged_at: Elapsed seconds at which it was staged
+    """
+
+    tiles_sent: int
+    drawn: tuple[list[HSBK], float] | None
+    level: float
+    version: int
+    staged_at: float
 
 
 def _between(start: HSBK, end: HSBK, progress: float) -> HSBK:
@@ -233,6 +281,10 @@ class EffectColorloop(FrameEffect):
         self._direction: int = 1
         self._schedules: dict[object, _Schedule] = {}
         self._writes: dict[object, asyncio.Task[None]] = {}
+        # What each participant's light was last sent, and what is about to be
+        self._written: dict[ParticipantKey, _Written] = {}
+        self._targets: dict[ParticipantKey, _Written] = {}
+        self._staged: dict[object, _Staged] = {}
 
     @property
     def name(self) -> str:
@@ -259,6 +311,9 @@ class EffectColorloop(FrameEffect):
         the Conductor restores.
         """
         self._schedules = {}
+        self._written = {}
+        self._targets = {}
+        self._staged = {}
         try:
             await super().async_play()
         finally:
@@ -295,18 +350,21 @@ class EffectColorloop(FrameEffect):
         key: object = writer.animator if slot else writer
         schedule = self._schedules.setdefault(key, _Schedule())
         if slot:
+            self._note_staged_was_sent(idx, writer)
             if writer.tile_shared(self._animators):
                 # Another effect's frames carry the slot.
                 writer.streaming = False
                 schedule.streamed = True
                 writer.stage(frame)
-                sent_at = self._started_at + ctx.elapsed_s
                 level = self._level(idx, writer)
-                level.sent_version = level.version
-                self._keep_last_frame(idx, writer)
-                shown = self._shown_by(idx, writer)
-                if shown is not None:
-                    shown.send(level.at(sent_at), writer.duration_ms / 1000, sent_at)
+                frame_key = self._frame_key(idx, writer)
+                self._staged[writer] = _Staged(
+                    tiles_sent=writer.tiles_sent,
+                    drawn=self._drawn_frames.get(frame_key) if frame_key else None,
+                    level=level.at(self._started_at + ctx.elapsed_s),
+                    version=level.version,
+                    staged_at=ctx.elapsed_s,
+                )
                 return
             if writer.hold_remaining > 0 and not _on_thread(self.participants[idx]):
                 # Frames show the other light component's fade exactly.
@@ -317,12 +375,7 @@ class EffectColorloop(FrameEffect):
             writer.streaming = False
 
         now = ctx.elapsed_s
-        # The light fades between writes, so its last frame is the color of
-        # the moment, at the level the writes so far have brought it to.
-        shown = self._shown_by(idx, writer)
-        self._keep_last_frame(
-            idx, writer, None if shown is None else shown.at(self._started_at + now)
-        )
+        self._report_written(idx, writer, now)
         version = writer.hold_version if slot else 0
         level = self._level(idx, writer)
         levels = self._levels_sent_with(writer) if slot else [level]
@@ -399,6 +452,18 @@ class EffectColorloop(FrameEffect):
         else:
             target = self._draw_at(ctx, ends_at)
         scale = level.at(self._started_at + ends_at)
+        shown = self._shown_by(idx, writer)
+        end = scale_colors(target[:1], scale)[0]
+        written = _Written(
+            start=self._color_shown(idx, writer, ctx, end),
+            end=end,
+            pixels=ctx.pixel_count,
+            sent_at=now,
+            duration=duration,
+        )
+        written_key = self._frame_key(idx, writer)
+        if written_key is not None:
+            self._targets[written_key] = written
 
         if slot:
             # The slot's fade starts from the colour of the moment.
@@ -424,16 +489,23 @@ class EffectColorloop(FrameEffect):
                 duration,
                 self._started_at + ends_at,
             )
+            for sent_idx, sent in self._sent_with(idx, writer):
+                sent_key = self._frame_key(sent_idx, sent)
+                if sent_key is not None and sent_key in self._targets:
+                    self._written[sent_key] = self._targets[sent_key]
+                    self._report_written(sent_idx, sent, now)
         else:
-            color = target[0] if scale == 1.0 else scale_colors(target[:1], scale)[0]
             sent_version = level.version
+            light = self.participants[idx]
 
             def on_send() -> None:
                 level.sent_version = sent_version
                 if shown is not None:
                     shown.send(scale, duration, self._started_at + now)
+                self._written[participant_key(light)] = written
+                self._report_written(idx, writer, now)
 
-            self._write_color(writer, self.participants[idx], color, duration, on_send)
+            self._write_color(writer, light, end, duration, on_send)
 
         schedule.next_at = ends_at
         if (
@@ -450,6 +522,83 @@ class EffectColorloop(FrameEffect):
         schedule.color_from = color_from
         schedule.color_to = color_to
         schedule.resumes = for_level
+
+    def _color_shown(
+        self, idx: int, writer: object, ctx: FrameContext, unknown: HSBK
+    ) -> HSBK:
+        """The color a participant's light shows at the moment of a frame.
+
+        Args:
+            idx: The writer's index among the borrowed writers
+            writer: The writer
+            ctx: The participant's frame context
+            unknown: The color to assume for a light that was not read
+        """
+        key = self._frame_key(idx, writer)
+        written = self._written.get(key) if key is not None else None
+        if written is not None:
+            return written.at(ctx.elapsed_s)
+        if ctx.device_index >= len(self._initial_colors):
+            return unknown
+        # Nothing is written yet: the light still has the color setup read.
+        color = self._initial_colors[ctx.device_index]
+        shown = self._shown_by(idx, writer)
+        if shown is None:
+            return color
+        return scale_colors([color], shown.at(self._started_at + ctx.elapsed_s))[0]
+
+    def _report_written(self, idx: int, writer: object, elapsed_s: float) -> None:
+        """Keep the color the light has faded to as its last frame.
+
+        Worked out from what was sent: the light fades between writes, and a
+        color drawn for the moment may not be the one it is fading to.
+        """
+        key = self._frame_key(idx, writer)
+        written = self._written.get(key) if key is not None else None
+        if key is not None and written is not None:
+            self._last_frames[key] = [written.at(elapsed_s)] * written.pixels
+            self._last_frame_levels[key] = 1.0
+
+    def _keep_last_frame(
+        self,
+        idx: int,
+        writer: object,
+        drawn: tuple[list[HSBK], float] | None = None,
+    ) -> None:
+        """Keep a sent frame, which the next write then fades on from."""
+        super()._keep_last_frame(idx, writer, drawn)
+        key = self._frame_key(idx, writer)
+        frame = self._last_frames.get(key) if key is not None else None
+        if key is not None and frame:
+            color = scale_colors(frame[:1], self._last_frame_levels[key])[0]
+            self._written[key] = _Written(start=color, end=color, pixels=len(frame))
+
+    def _note_staged_was_sent(self, idx: int, writer: AnimatorWriter) -> None:
+        """Note a staged frame as sent, if another effect's frame carried it."""
+        staged = self._staged.get(writer)
+        if staged is None or writer.tiles_sent == staged.tiles_sent:
+            return
+        del self._staged[writer]
+        self._level(idx, writer).sent_version = staged.version
+        shown = self._shown_by(idx, writer)
+        if shown is not None:
+            sent_at = self._started_at + staged.staged_at
+            shown.send(staged.level, writer.duration_ms / 1000, sent_at)
+        if staged.drawn is not None:
+            self._keep_last_frame(idx, writer, staged.drawn)
+
+    def _rename_participant(self, old: object, new: object) -> None:
+        """Carry what was last written over to the key it draws as now."""
+        super()._rename_participant(old, new)
+        written = self._written.pop(cast("ParticipantKey", old), None)
+        if written is not None:
+            self._written[cast("ParticipantKey", new)] = written
+
+    def _forget_participant(self, key: ParticipantKey) -> None:
+        """Forget what was last written to a participant that left."""
+        super()._forget_participant(key)
+        for written_key in keys_of(key, self._written):
+            del self._written[written_key]
 
     def _draw_at(self, ctx: FrameContext, elapsed_s: float) -> list[HSBK]:
         """Draw a participant's colors for another moment."""
@@ -469,6 +618,7 @@ class EffectColorloop(FrameEffect):
         Its light is about to be restored or handed to another effect, which
         a late write would overwrite.
         """
+        self._staged.pop(writer, None)
         write = self._writes.pop(writer, None)
         if write is not None:
             write.cancel()

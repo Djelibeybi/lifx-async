@@ -306,6 +306,15 @@ class AnimatorWriter:
         return min(running) if running else None
 
     @property
+    def tiles_sent(self) -> int:
+        """A count that goes up with every frame sent through the Animator.
+
+        A writer that only stages its slot can tell from it that another
+        writer's frame has carried the slot to the light.
+        """
+        return self._animator._frames_sent
+
+    @property
     def hold_remaining(self) -> float:
         """Seconds left of a fade asked of the tile's held colours, or 0."""
         hold = self._animator._hold
@@ -444,6 +453,8 @@ class Animator:
         self._last_frame_at: float | None = None
         # Tile writes in progress, which hold frames back
         self._tile_writes = 0
+        # Frames sent so far, leaving out any the ack gate dropped
+        self._frames_sent = 0
         self._geometry: _Geometry | None = None
         self._device: Light | None = None
         # Light component slots: the open writers, each slot's latest frame,
@@ -1203,6 +1214,7 @@ class Animator:
             # Read after each packet: building and sending a frame takes time.
             self._last_frame_at = time.monotonic()
 
+        self._frames_sent += 1
         end_time = time.perf_counter()
 
         return AnimatorStats(

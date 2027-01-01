@@ -16,7 +16,7 @@ import copy
 import logging
 import time
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -45,6 +45,21 @@ def writer_component(writer: object) -> ComponentName | None:
     if not isinstance(writer, AnimatorWriter):
         return None
     return cast("ComponentName | None", writer.component)
+
+
+def keys_of(
+    key: ParticipantKey, kept: Iterable[ParticipantKey]
+) -> list[ParticipantKey]:
+    """The keys among ``kept`` that belong to one participant.
+
+    A whole-light Mirror effect keeps a frame for each ring, under the ring's
+    own key.
+    """
+    return [
+        other
+        for other in kept
+        if other == key or (isinstance(other, tuple) and other[0] == key)
+    ]
 
 
 def writer_participant(writer: object) -> ComponentName | None:
@@ -327,6 +342,14 @@ class FrameEffect(LIFXEffect):
         if shown is not None:
             self._shown[cast("ParticipantKey", new)] = shown
 
+    def _forget_participant(self, key: ParticipantKey) -> None:
+        """Forget the level and last frame of a participant that left."""
+        self._levels.pop(key, None)
+        self._shown.pop(key, None)
+        for frame_key in keys_of(key, self._last_frames):
+            del self._last_frames[frame_key]
+            self._last_frame_levels.pop(frame_key, None)
+
     async def _startup_color(self, light: Light) -> HSBK:
         """The startup color, scaled by the light's level as its frames are."""
         color = await super()._startup_color(light)
@@ -511,24 +534,31 @@ class FrameEffect(LIFXEffect):
             if writer.shares_tile_with(other)
         ]
 
+    def _frame_key(self, idx: int, writer: object) -> ParticipantKey | None:
+        """The key a writer's last frame is kept under, if it has a light."""
+        if idx >= len(self.participants):
+            return None
+        return participant_key(self.participants[idx], writer_component(writer))
+
     def _keep_last_frame(
-        self, idx: int, writer: object, level: float | None = None
+        self,
+        idx: int,
+        writer: object,
+        drawn: tuple[list[HSBK], float] | None = None,
     ) -> None:
-        """Make what a writer drew this frame its participant's last frame.
+        """Make a frame that was sent its participant's last frame.
 
         Args:
             idx: The writer's index among the borrowed writers
             writer: The writer
-            level: The level the light shows it at, or None for the one it
-                was drawn at
+            drawn: The frame and its level, or None for what the writer drew
+                this frame
         """
-        if idx >= len(self.participants):
-            return
-        key = participant_key(self.participants[idx], writer_component(writer))
-        drawn = self._drawn_frames.get(key)
-        if drawn is not None:
-            self._last_frames[key] = drawn[0]
-            self._last_frame_levels[key] = drawn[1] if level is None else level
+        key = self._frame_key(idx, writer)
+        if key is not None and drawn is None:
+            drawn = self._drawn_frames.get(key)
+        if key is not None and drawn is not None:
+            self._last_frames[key], self._last_frame_levels[key] = drawn
 
     def _level(self, idx: int, writer: object) -> Level:
         """The level of the participant a writer draws, full if it has none."""
@@ -635,9 +665,8 @@ def note_setup_levels(effect: FrameEffect, levels: list[float]) -> None:
 
 
 def drop_level(effect: FrameEffect, key: ParticipantKey) -> None:
-    """Forget the level of a participant that left a frame effect."""
-    effect._levels.pop(key, None)
-    effect._shown.pop(key, None)
+    """Forget the level and last frame of a participant that left an effect."""
+    effect._forget_participant(key)
 
 
 def drop_participant(effect: FrameEffect, idx: int) -> None:

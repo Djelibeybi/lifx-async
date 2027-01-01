@@ -1417,17 +1417,26 @@ class TestTheLastFrameIsTheOneSent:
             assert conductor.get_last_frame(bulb) is None
             await conductor.stop([bulb])
 
-    async def test_a_colorloop_level_is_reported_once_it_is_written(
+    async def test_a_colorloop_reports_only_what_it_wrote(
         self, ceiling_device, effect_clock: EffectClock
     ) -> None:
         """The color is the moment's, as the light fades between its writes."""
         conductor = Conductor()
         parts = [ceiling_device.downlight]
         async with _open(ceiling_device):
-            await conductor.start(
-                EffectColorloop(period=60, change=60, brightness=0.8), parts
-            )
+            with pytest.MonkeyPatch.context() as patch:
+                self._gate(patch)
+                await conductor.start(
+                    EffectColorloop(period=60, change=60, brightness=0.8), parts
+                )
+                await asyncio.sleep(0.15)
+                assert conductor.get_last_frame(parts[0]) is None
+            await asyncio.sleep(0.15)
+            effect_clock.advance(9.9)
+            await asyncio.sleep(0.15)
+            effect_clock.advance(10)
             await self._last(conductor, parts, 0.8)
+
             with pytest.MonkeyPatch.context() as patch:
                 self._gate(patch)
                 await conductor.set_brightness(parts[0], 0.5)
@@ -1440,6 +1449,23 @@ class TestTheLastFrameIsTheOneSent:
 
             await self._last(conductor, parts, 0.4)
             await conductor.stop(parts)
+
+    async def test_a_light_that_rejoins_reports_nothing_from_before(
+        self, bulb, other_bulb
+    ) -> None:
+        conductor = Conductor()
+        effect = _Flat(0.6)
+        async with _open(bulb, other_bulb):
+            await conductor.start(effect, [bulb, other_bulb])
+            await self._last(conductor, [bulb], 0.6)
+            await conductor.remove_lights([bulb])
+            with pytest.MonkeyPatch.context() as patch:
+                self._gate(patch)
+                await conductor.add_lights(effect, [bulb])
+                await asyncio.sleep(0.05)
+
+                assert conductor.get_last_frame(bulb) is None
+            await conductor.stop([bulb, other_bulb])
 
 
 class _Writes:

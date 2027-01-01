@@ -18,6 +18,7 @@ from lifx.effects.frame_effect import (
     FrameContext,
     FrameEffect,
     drop_participant,
+    last_frame,
     lend_levels,
     note_setup_levels,
     replace_writer,
@@ -527,6 +528,7 @@ def _slot_writer(
     writer.slot_deadline.return_value = None
     writer.hold_remaining = fade
     writer.hold_version = version
+    writer.tiles_sent = 0
     writer.send_frame.return_value = AnimatorStats(
         packets_sent=1, total_time_ms=0.0, gated=gated
     )
@@ -1046,9 +1048,21 @@ class _Steps:
         """Deliver a frame every 50 ms from start up to, not including, end."""
         for frame in range(round(start * 20), round(end * 20)):
             elapsed = frame / 20
-            shown = _dimmed(elapsed, self.level.at(elapsed))
+            level = self.level.at(elapsed)
+            # As the frame loop does
+            drawn = self.effect.generate_frame(_ctx(elapsed))
+            self.effect._drawn_frames = {self.light.serial: (drawn, level)}
+            shown = _dimmed(elapsed, level)
             self.effect._deliver(0, self.writer, [shown], _ctx(elapsed), False)
             await asyncio.sleep(0)
+
+    @property
+    def reported(self) -> tuple[int, float] | None:
+        """The hue and brightness the last frame reports."""
+        frame = last_frame(self.effect, self.light.serial)
+        if frame is None:
+            return None
+        return round(frame[0].hue), pytest.approx(frame[0].brightness, abs=1e-6)
 
     @property
     def writes(self) -> list[tuple[int, float, float]]:
@@ -1182,12 +1196,20 @@ class TestColorloopLevelOnAWholeLight:
         red = HSBK(0, 1.0, 0.8, 3500)
         green = HSBK(100, 1.0, 0.4, 3500)
         effect = EffectColorloop(palette=[red, green], period=2, transition=0.25)
+        effect._initial_colors = [HSBK(40, 1.0, 0.8, 3500)]
         steps = _Steps(effect, Level())
-        await steps.play(0, 0.5)
+        await steps.play(0, 0.15)
+        # 0.1 seconds into 0.25, from the color the light had
+        assert steps.reported == (64, 0.64)
+        await steps.play(0.15, 0.5)
+        assert steps.reported == (100, 0.4)
 
         steps.level.change(0.5, 0.0, now=0.5)
-        await steps.play(0.5, 1)
+        await steps.play(0.5, 0.6)
+        assert steps.reported == (100, 0.2)
+        await steps.play(0.6, 1)
 
+        assert steps.reported == (100, 0.2)
         assert steps.writes == [(100, 0.4, 0.25), (100, 0.2, 0.05)]
 
     async def test_a_palette_fade_is_met_part_way_between_its_colors(self) -> None:
@@ -1308,6 +1330,7 @@ class TestColorloopLevelOnAComponent:
         levels[0].change(0.5, 0.0, now=0.0)
         self._play(effect, writers, levels, 0, 0.5)
         writers[0].tile_shared.return_value = False
+        writers[0].tiles_sent += 1
 
         self._play(effect, writers, levels, 0.5, 1)
 
@@ -1431,14 +1454,53 @@ class TestColorloopNotesWhatShows:
 
         assert shown.at(10) == 1.0
 
-    @pytest.mark.parametrize("writer", [{"shared": True}, {"fade": 2.0}])
-    def test_frames_show_over_a_frames_transition(self, writer: Any) -> None:
-        """Another effect's frames carry the slot, or colorloop's own do."""
-        effect, slot, shown = self._set_up(**writer)
+    def test_its_own_frames_show_over_a_frames_transition(self) -> None:
+        effect, slot, shown = self._set_up(fade=2.0)
 
         effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
 
         assert [shown.at(now) for now in (0, 0.05, 0.1)] == [1.0, 0.75, 0.5]
+
+    def test_another_effects_frames_show_once_they_are_sent(self) -> None:
+        """They carry the slot, but may be held back themselves."""
+        effect, slot, shown = self._set_up(shared=True)
+        key = ("d073d5000001", "uplight")
+        color = HSBK(120, 1.0, 0.8, 3500)
+        effect._drawn_frames = {key: ([color], 0.5)}
+        for elapsed in (0, 0.05):
+            effect._deliver(0, slot, [_hue_at(0)], _ctx(elapsed), False)
+        assert shown.at(10) == 1.0
+        assert last_frame(effect, key) is None
+
+        slot.tiles_sent += 1
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0.1), False)
+
+        assert [shown.at(now) for now in (0.05, 0.1, 0.15)] == [
+            1.0,
+            pytest.approx(0.75),
+            0.5,
+        ]
+        assert last_frame(effect, key) == [color.with_brightness(0.4)]
+
+    def test_a_frame_with_no_colors_kept_still_shows_its_level(self) -> None:
+        """An effect drawn straight to protocol colors has no last frame."""
+        effect, slot, shown = self._set_up(shared=True)
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
+        slot.tiles_sent += 1
+
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0.1), False)
+
+        assert shown.at(1) == 0.5
+        assert last_frame(effect, ("d073d5000001", "uplight")) is None
+
+    def test_a_writer_without_a_participant_reports_nothing(self) -> None:
+        effect, slot, _ = self._set_up()
+        effect.participants = []
+
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
+
+        slot.send_frame.assert_called_once()
+        assert last_frame(effect, ("d073d5000001", "uplight")) is None
 
 
 class TestColorloopKeepsTheBrightnessItFound:
