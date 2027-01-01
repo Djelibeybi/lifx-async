@@ -1,6 +1,7 @@
 """Tests for EffectColorloop."""
 
 import asyncio
+import math
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -10,14 +11,18 @@ from lifx.animation.animator import AnimatorStats, AnimatorWriter
 from lifx.color import HSBK
 from lifx.const import KELVIN_NEUTRAL
 from lifx.devices.base import Connectivity
+from lifx.devices.component.participant import ComponentName
 from lifx.effects.base import LIFXEffect
 from lifx.effects.colorloop import EffectColorloop
 from lifx.effects.frame_effect import (
     FrameContext,
     FrameEffect,
     drop_participant,
+    lend_levels,
+    note_setup_levels,
     replace_writer,
 )
+from lifx.effects.level import Level, scale_frame
 from lifx.exceptions import LifxTimeoutError
 from lifx.protocol.protocol_types import LightHsbk
 from tests.conftest import HANG_GUARD_TIMEOUT
@@ -1018,3 +1023,347 @@ class TestColorloopPalette:
 
     def test_without_palette_behaviour_is_unchanged(self) -> None:
         assert EffectColorloop().palette is None
+
+
+def _dimmed(elapsed: float, level: float) -> tuple[int, int, int, int]:
+    """The protocol color _loop() shows at a moment, at a level."""
+    return scale_frame([_hue_at(elapsed)], level)[0]
+
+
+class _Steps:
+    """A color loop on one light, driven a frame at a time from _ctx(0)."""
+
+    def __init__(self, effect: EffectColorloop, level: Level) -> None:
+        self.effect = effect
+        self.level = level
+        self.light = _light()
+        self.writer = MagicMock()
+        effect.participants = [self.light]
+        effect._animators = [self.writer]
+        lend_levels(effect, {self.light.serial: level})
+
+    async def play(self, start: float, end: float) -> None:
+        """Deliver a frame every 50 ms from start up to, not including, end."""
+        for frame in range(round(start * 20), round(end * 20)):
+            elapsed = frame / 20
+            shown = _dimmed(elapsed, self.level.at(elapsed))
+            self.effect._deliver(0, self.writer, [shown], _ctx(elapsed), False)
+            await asyncio.sleep(0)
+
+    @property
+    def writes(self) -> list[tuple[int, float, float]]:
+        """Each color write: its hue, brightness and duration."""
+        return [
+            (
+                round(call.args[0].hue),
+                pytest.approx(call.args[0].brightness, abs=1e-6),
+                pytest.approx(call.kwargs["duration"], abs=1e-6),
+            )
+            for call in self.light.set_color.call_args_list
+        ]
+
+
+class TestColorloopLevelOnAWholeLight:
+    """Each write is scaled by the level due when it ends."""
+
+    async def test_a_steady_level_scales_each_step(self) -> None:
+        steps = _Steps(_loop(), Level(0.5))
+
+        await steps.play(0, 2)
+
+        assert steps.writes == [(130, 0.4, 1.0), (140, 0.4, 1.0)]
+
+    async def test_a_change_part_way_through_a_step_shows_at_once(self) -> None:
+        """One short write applies it, then another carries on with the step."""
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+
+        steps.level.change(0.5, 0.0, now=0.49)
+        await steps.play(0.5, 2)
+
+        assert steps.writes == [
+            (130, 0.8, 1.0),
+            (126, 0.4, 0.05),
+            (130, 0.4, 0.45),
+            (140, 0.4, 1.0),
+        ]
+
+    async def test_a_fade_shorter_than_a_step_ends_on_time(self) -> None:
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.25)
+
+        steps.level.change(0.25, 0.5, now=0.25)
+        await steps.play(0.25, 2)
+
+        assert steps.writes == [
+            (130, 0.8, 1.0),
+            (128, 0.2, 0.5),
+            (130, 0.2, 0.25),
+            (140, 0.2, 1.0),
+        ]
+
+    async def test_a_fade_longer_than_a_step_is_followed_step_by_step(self) -> None:
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+
+        steps.level.change(0.5, 2.0, now=0.5)
+        await steps.play(0.5, 4)
+
+        assert steps.writes == [
+            (130, 0.8, 1.0),
+            (130, 0.8 * steps_level(0.25), 0.5),
+            (140, 0.8 * steps_level(0.75), 1.0),
+            (145, 0.4, 0.5),
+            (150, 0.4, 0.5),
+            (160, 0.4, 1.0),
+        ]
+
+    async def test_a_change_during_a_fade_replaces_it(self) -> None:
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+        steps.level.change(0.25, 2.0, now=0.5)
+        await steps.play(0.5, 0.75)
+
+        steps.level.change(1.0, 0.0, now=0.74)
+        await steps.play(0.75, 1)
+
+        assert steps.writes[2:] == [(128, 0.8, 0.05), (130, 0.8, 0.2)]
+
+    async def test_a_fade_shorter_than_a_frame_is_a_change_at_once(self) -> None:
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+
+        steps.level.change(0.5, 0.01, now=0.5)
+        await steps.play(0.5, 1)
+
+        assert steps.writes[1:] == [(126, 0.4, 0.05), (130, 0.4, 0.45)]
+
+    async def test_a_change_does_not_turn_a_settled_color_back(self) -> None:
+        """With a short transition the step's color is reached early and held."""
+        steps = _Steps(_loop(transition=0.25), Level())
+        await steps.play(0, 0.5)
+
+        steps.level.change(0.5, 0.0, now=0.5)
+        await steps.play(0.5, 1.5)
+
+        assert steps.writes == [
+            (130, 0.8, 0.25),
+            (130, 0.4, 0.05),
+            (140, 0.4, 0.25),
+        ]
+
+    async def test_a_change_during_a_transition_does_not_lengthen_it(self) -> None:
+        steps = _Steps(_loop(transition=0.5), Level())
+        await steps.play(0, 0.25)
+
+        steps.level.change(0.5, 0.0, now=0.25)
+        await steps.play(0.25, 1.5)
+
+        assert steps.writes == [
+            (130, 0.8, 0.5),
+            (126, 0.4, 0.05),
+            (130, 0.4, 0.2),
+            (140, 0.4, 0.5),
+        ]
+
+    async def test_a_fade_goes_on_while_a_settled_color_is_held(self) -> None:
+        steps = _Steps(_loop(transition=0.25), Level())
+
+        steps.level.change(0.5, 0.75, now=0.0)
+        await steps.play(0, 1)
+
+        level = 1 - 0.5 * (1 - math.cos(math.pi / 3)) / 2
+        assert steps.writes == [
+            (130, 0.8 * level, 0.25),
+            (130, 0.4, 0.5),
+        ]
+
+    async def test_a_palette_color_holds_through_a_change(self) -> None:
+        red = HSBK(0, 1.0, 0.8, 3500)
+        green = HSBK(100, 1.0, 0.4, 3500)
+        effect = EffectColorloop(palette=[red, green], period=2, transition=0.25)
+        steps = _Steps(effect, Level())
+        await steps.play(0, 0.5)
+
+        steps.level.change(0.5, 0.0, now=0.5)
+        await steps.play(0.5, 1)
+
+        assert steps.writes == [(100, 0.4, 0.25), (100, 0.2, 0.05)]
+
+    async def test_a_palette_fade_is_met_part_way_between_its_colors(self) -> None:
+        """The firmware is half-way from one color to the next, the short way."""
+        red = HSBK(350, 1.0, 0.8, 3500)
+        green = HSBK(50, 0.5, 0.4, 2500)
+        steps = _Steps(EffectColorloop(palette=[red, green], period=2), Level())
+        await steps.play(0, 0.25)
+
+        steps.level.change(0.5, 0.25, now=0.25)
+        await steps.play(0.25, 1)
+
+        assert steps.writes[1:] == [(20, 0.3, 0.25), (50, 0.2, 0.5)]
+        middle = steps.light.set_color.call_args_list[1].args[0]
+        assert middle.saturation == pytest.approx(0.75)
+        assert middle.kelvin == 3000
+
+
+def steps_level(progress: float) -> float:
+    """A fade from 1.0 to 0.5, part-way along the half-sine curve."""
+    return 1.0 - 0.5 * (1 - math.cos(math.pi * progress)) / 2
+
+
+class TestColorloopLevelOnAComponent:
+    """A light component's tile is sent at the level due when each send ends."""
+
+    def _play(
+        self,
+        effect: EffectColorloop,
+        writers: list[MagicMock],
+        levels: list[Level],
+        start: float,
+        end: float,
+    ) -> None:
+        for frame in range(round(start * 20), round(end * 20)):
+            elapsed = frame / 20
+            for idx, (writer, level) in enumerate(zip(writers, levels)):
+                effect._deliver(
+                    idx,
+                    writer,
+                    [_dimmed(elapsed, level.at(elapsed))],
+                    _ctx(elapsed),
+                    idx < len(writers) - 1,
+                )
+
+    def _set_up(
+        self, *components: ComponentName, **kwargs: Any
+    ) -> tuple[EffectColorloop, list[MagicMock], list[Level]]:
+        effect = _loop(**kwargs)
+        tile = object()
+        light = _light()
+        light._evidenced_connectivity.return_value = Connectivity.THREAD
+        writers, levels = [], []
+        for component in components:
+            writer = _slot_writer(tile=tile)
+            writer.component = component
+            writer.whole_light = False
+            writers.append(writer)
+            levels.append(Level())
+            lend_levels(effect, {(light.serial, component): levels[-1]})
+        effect.participants = [light] * len(components)
+        effect._animators = list(writers)
+        for writer in writers:
+            writer.shares_tile_with.side_effect = lambda _other: True
+        return effect, writers, levels
+
+    def _sends(self, writer: MagicMock) -> list[tuple[Any, int]]:
+        return [
+            (c.args[0][0], c.kwargs["duration_ms"])
+            for c in writer.send_frame.call_args_list
+        ]
+
+    def test_a_change_part_way_through_a_step_shows_at_once(self) -> None:
+        effect, writers, levels = self._set_up("uplight")
+        self._play(effect, writers, levels, 0, 0.5)
+
+        levels[0].change(0.5, 0.0, now=0.5)
+        self._play(effect, writers, levels, 0.5, 1)
+
+        # 125.5 degrees rounds to even, as the effect rounds every hue
+        assert self._sends(writers[0]) == [
+            (_hue_at(1.0), 1000),
+            (_dimmed(0.55, 0.5), 50),
+            (_dimmed(1.0, 0.5), 450),
+        ]
+
+    def test_fades_shorter_and_longer_than_a_step_end_on_time(self) -> None:
+        for duration, expected in (
+            (0.5, [(0.5, 0.5, 500), (1.0, 0.5, 500), (2.0, 0.5, 1000)]),
+            (1.5, [(1.0, None, 1000), (1.5, 0.5, 500), (2.0, 0.5, 500)]),
+        ):
+            effect, writers, levels = self._set_up("uplight")
+            levels[0].change(0.5, duration, now=0.0)
+
+            self._play(effect, writers, levels, 0, 2)
+
+            assert self._sends(writers[0]) == [
+                (_dimmed(end, level if level is not None else steps_level(2 / 3)), ms)
+                for end, level, ms in expected
+            ]
+
+    def test_two_components_on_one_tile_share_each_send(self) -> None:
+        """One transition per tile: a fade on either shortens both."""
+        effect, writers, levels = self._set_up("uplight", "downlight")
+        self._play(effect, writers, levels, 0, 0.5)
+        for writer in writers:
+            writer.stage.reset_mock()
+
+        levels[0].change(0.5, 0.25, now=0.5)
+        self._play(effect, writers, levels, 0.5, 1)
+
+        staged = [
+            (c.args[0][0], c.kwargs["duration_ms"])
+            for c in writers[0].stage.call_args_list
+            if c.kwargs.get("settled")
+        ]
+        assert staged == [(_dimmed(0.75, 0.5), 250), (_dimmed(1.0, 0.5), 250)]
+        assert self._sends(writers[1])[1:] == [
+            (_hue_at(0.75), 250),
+            (_hue_at(1.0), 250),
+        ]
+
+    def test_a_gated_change_is_tried_again(self) -> None:
+        effect, writers, levels = self._set_up("uplight")
+        self._play(effect, writers, levels, 0, 0.25)
+        writers[0].send_frame.return_value = AnimatorStats(
+            packets_sent=0, total_time_ms=0.0, gated=True
+        )
+        levels[0].change(0.5, 0.0, now=0.25)
+        self._play(effect, writers, levels, 0.25, 0.3)
+
+        writers[0].send_frame.return_value = AnimatorStats(
+            packets_sent=1, total_time_ms=0.0
+        )
+        self._play(effect, writers, levels, 0.3, 1)
+
+        assert self._sends(writers[0])[2:] == [
+            (_dimmed(0.35, 0.5), 50),
+            (_dimmed(1.0, 0.5), 650),
+        ]
+
+    def test_another_slots_fade_is_still_written_when_the_color_has_settled(
+        self,
+    ) -> None:
+        """Only colorloop's own color is done: the tile's other fade is not."""
+        effect, writers, levels = self._set_up("uplight", transition=0.25)
+        self._play(effect, writers, levels, 0, 0.5)
+
+        levels[0].change(0.5, 0.0, now=0.5)
+        writers[0].hold_remaining = 2.0
+        self._play(effect, writers, levels, 0.5, 1)
+
+        settled = scale_frame([_hue_at(1.0)], 0.5)[0]
+        assert self._sends(writers[0])[1:] == [(settled, 50), (settled, 450)]
+
+
+class TestColorloopKeepsTheBrightnessItFound:
+    """A color read from a light shown at a level is not dimmed twice."""
+
+    async def test_a_light_taken_over_below_full_is_read_as_full(self) -> None:
+        effect = EffectColorloop()
+        light = MagicMock()
+        light.get_color = AsyncMock(return_value=(HSBK(10, 1, 0.06, 3500), 1, ""))
+        note_setup_levels(effect, [0.1])
+
+        await effect.async_setup([light])
+
+        # 0.06 is a drawn 0.6 at a level of 0.1, not too dim to be seen
+        assert effect._initial_colors[0].brightness == pytest.approx(0.6)
+
+    async def test_a_color_too_dim_to_see_still_gets_the_fallback(self) -> None:
+        effect = EffectColorloop()
+        light = MagicMock()
+        light.get_color = AsyncMock(return_value=(HSBK(10, 1, 0.01, 3500), 1, ""))
+        note_setup_levels(effect, [0.5])
+
+        await effect.async_setup([light])
+
+        assert effect._initial_colors[0].brightness == pytest.approx(0.8)

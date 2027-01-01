@@ -5,12 +5,18 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from lifx.color import HSBK
+from lifx.devices.component.effect_support import component_positions
+from lifx.devices.component.light import ComponentMatrixLight
+from lifx.devices.component.participant import ComponentName
+from lifx.devices.light import Light
 from lifx.devices.matrix import MatrixLight
 from lifx.devices.multizone import MultiZoneLight
+from lifx.devices.paint_record import PaintRecord
 from lifx.effects.models import PreState
-from lifx.effects.state_manager import DeviceStateManager
+from lifx.effects.state_manager import DeviceStateManager, prestate_at
 from lifx.exceptions import LifxTimeoutError
 from lifx.protocol.protocol_types import MultiZoneApplicationRequest
+from tests.test_devices.test_component_transitions import build_rig
 
 
 @pytest.fixture
@@ -745,3 +751,148 @@ class TestSettleWindowNeedsACompleteRestore:
         await manager.capture_state(light)
 
         light.get_color.assert_awaited_once()
+
+
+def _shades(*brightness: float) -> list[HSBK]:
+    return [HSBK(200, 0.5, b, 3500) for b in brightness]
+
+
+def _brightness(colors: list[HSBK] | None) -> list[float]:
+    assert colors is not None
+    return [color.brightness for color in colors]
+
+
+def _strip() -> MultiZoneLight:
+    return MultiZoneLight(serial="d073d5000096", ip="192.0.2.1")
+
+
+class TestPrestateAt:
+    """The state a restore puts back once a level was set during the run."""
+
+    def test_no_level_set_leaves_the_state_alone(self) -> None:
+        prestate = PreState(power=True, color=_shades(0.8)[0])
+
+        assert prestate_at(_strip(), None, prestate, None) is prestate
+
+    def test_a_bulb_comes_back_at_the_level(self) -> None:
+        prestate = PreState(power=True, color=HSBK(120, 0.7, 0.8, 2700))
+
+        scaled = prestate_at(
+            Light(serial="d073d5000095", ip="192.0.2.1"), None, prestate, 0.3
+        )
+
+        assert scaled.color == HSBK(120, 0.7, 0.3, 2700)
+        assert scaled.power is True
+        assert prestate.color.brightness == 0.8
+
+    @pytest.mark.parametrize("first", [0.0, 0.1])
+    def test_a_strip_scales_by_its_brightest_zone(self, first: float) -> None:
+        """GetColor reports only zone 0, which may be dim or off."""
+        zones = _shades(first, 0.8, 0.4)
+        prestate = PreState(power=True, color=zones[0], zone_colors=zones)
+
+        scaled = prestate_at(_strip(), None, prestate, 0.4)
+
+        assert _brightness(scaled.zone_colors) == pytest.approx([first / 2, 0.4, 0.2])
+
+    @pytest.mark.parametrize("first", [0.0, 0.1])
+    def test_a_matrix_light_scales_by_its_brightest_pixel(self, first: float) -> None:
+        light = MatrixLight(serial="d073d5000094", ip="192.0.2.1")
+        light._device_chain = [MagicMock(width=2, height=1)] * 2
+        # The cell past each tile's own two is padding, which is never shown
+        tiles = [_shades(first, 0.2, 1.0), _shades(0.5, 0.25, 1.0)]
+        prestate = PreState(power=True, color=tiles[0][0], tile_colors=tiles)
+
+        scaled = prestate_at(light, None, prestate, 1.0)
+
+        assert scaled.tile_colors is not None
+        assert _brightness(scaled.tile_colors[0]) == pytest.approx([first * 2, 0.4, 1])
+        assert _brightness(scaled.tile_colors[1]) == pytest.approx([1.0, 0.5, 1])
+
+    def test_a_dark_light_is_left_as_captured(self) -> None:
+        zones = _shades(0.0, 0.0)
+        prestate = PreState(power=True, color=zones[0], zone_colors=zones)
+
+        scaled = prestate_at(_strip(), None, prestate, 0.5)
+
+        assert scaled.zone_colors == zones
+        assert scaled.color == zones[0]
+
+    def test_a_changed_brightness_ends_the_current_theme(self) -> None:
+        """As Light.set_brightness() does: the painted colors no longer show."""
+        zones = _shades(0.8, 0.4)
+        prestate = PreState(
+            power=True,
+            color=zones[0],
+            zone_colors=zones,
+            _paint_record=PaintRecord(kind="theme", slug="calm"),
+        )
+
+        assert prestate_at(_strip(), None, prestate, 0.4)._paint_record is None
+
+
+class TestPrestateAtOnComponents:
+    """A light component scales by its own cells, and takes its stored colors."""
+
+    @pytest.fixture
+    def ceiling(self, monkeypatch: pytest.MonkeyPatch) -> ComponentMatrixLight:
+        return build_rig(201, monkeypatch).light
+
+    def _prestate(
+        self, ceiling: ComponentMatrixLight, uplight: float, downlight: float
+    ) -> PreState:
+        tile = _shades(*[downlight] * 128)
+        for position in component_positions(ceiling, "uplight"):
+            tile[position] = _shades(uplight)[0]
+        return PreState(
+            power=True,
+            color=tile[0],
+            tile_colors=[tile],
+            stored_colors={"uplight": _shades(0.6), "downlight": _shades(*[0.8] * 127)},
+        )
+
+    def _cells(
+        self, ceiling: ComponentMatrixLight, prestate: PreState, name: ComponentName
+    ) -> list[float]:
+        assert prestate.tile_colors is not None
+        tile = prestate.tile_colors[0]
+        return [tile[p].brightness for p in component_positions(ceiling, name)]
+
+    def _stored(self, prestate: PreState, name: str) -> list[float]:
+        assert prestate.stored_colors is not None
+        return _brightness(prestate.stored_colors[name])
+
+    def test_a_component_scales_by_its_own_brightest_cell(self, ceiling) -> None:
+        prestate = self._prestate(ceiling, uplight=0.2, downlight=0.8)
+
+        scaled = prestate_at(ceiling, "uplight", prestate, 0.1)
+
+        assert self._cells(ceiling, scaled, "uplight") == pytest.approx([0.1])
+        assert self._stored(scaled, "uplight") == pytest.approx([0.3])
+        assert self._cells(ceiling, scaled, "downlight") == [0.8] * 127
+        assert self._stored(scaled, "downlight") == [0.8] * 127
+
+    def test_a_dark_component_keeps_its_stored_colors(self, ceiling) -> None:
+        prestate = self._prestate(ceiling, uplight=0.0, downlight=0.8)
+
+        scaled = prestate_at(ceiling, "uplight", prestate, 0.3)
+
+        assert scaled.stored_colors == prestate.stored_colors
+        assert scaled.tile_colors == prestate.tile_colors
+
+    def test_a_whole_light_scales_only_the_lit_components_stored_colors(
+        self, ceiling
+    ) -> None:
+        prestate = self._prestate(ceiling, uplight=0.0, downlight=0.8)
+
+        scaled = prestate_at(ceiling, None, prestate, 0.4)
+
+        assert self._cells(ceiling, scaled, "downlight") == pytest.approx([0.4] * 127)
+        assert self._stored(scaled, "downlight") == pytest.approx([0.4] * 127)
+        assert self._cells(ceiling, scaled, "uplight") == [0.0]
+        assert self._stored(scaled, "uplight") == [0.6]
+
+    def test_a_component_whose_tile_was_never_read_is_left_alone(self, ceiling) -> None:
+        prestate = PreState(power=True, color=_shades(0.8)[0])
+
+        assert prestate_at(ceiling, "uplight", prestate, 0.3) == prestate

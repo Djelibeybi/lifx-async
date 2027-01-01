@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from lifx.color import HSBK
 from lifx.effects.base import LIFXEffect
-from lifx.effects.frame_effect import FrameContext, FrameEffect, drop_participant
+from lifx.effects.frame_effect import (
+    FrameContext,
+    FrameEffect,
+    drop_participant,
+    last_frame,
+    lend_levels,
+)
+from lifx.effects.level import Level
 
 
 class ConcreteFrameEffect(FrameEffect):
@@ -416,3 +423,119 @@ class TestFramesBeyondTheParticipants:
 
         assert {k for *_, k in own.send_frame.call_args_list[0][0][0]} == {1234}
         assert {k for *_, k in extra.send_frame.call_args_list[0][0][0]} == {3500}
+
+
+class _DirectFrameEffect(FrameEffect):
+    """Overrides the protocol frame, as the faster effects do."""
+
+    def __init__(self) -> None:
+        super().__init__(power_on=False, fps=100.0)
+
+    @property
+    def name(self) -> str:
+        return "direct"
+
+    def generate_frame(self, ctx: FrameContext) -> list[HSBK]:
+        raise AssertionError("the protocol path is overridden")
+
+    def generate_protocol_frame(
+        self, ctx: FrameContext
+    ) -> list[tuple[int, int, int, int]]:
+        return [(7, 8, 60000 // (k + 1), 3500) for k in range(ctx.pixel_count)]
+
+
+def _participant(serial: str) -> MagicMock:
+    light = MagicMock()
+    light.serial = serial
+    light._clamp_frame.side_effect = lambda frame: frame
+    return light
+
+
+def _canvas(pixels: int) -> MagicMock:
+    writer = MagicMock(pixel_count=pixels, canvas_width=pixels, canvas_height=1)
+    writer.wraps = False
+    return writer
+
+
+async def _play_one_frame(effect: FrameEffect) -> None:
+    play = asyncio.create_task(effect.async_play())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    effect.stop()
+    await play
+
+
+class TestLevels:
+    """Each participant's frame is scaled by its own level."""
+
+    async def test_an_effect_that_overrides_the_protocol_frame_is_scaled(self) -> None:
+        effect = _DirectFrameEffect()
+        dim, full = _canvas(3), _canvas(3)
+        effect._animators = [dim, full]
+        effect.participants = [_participant("a"), _participant("b")]
+        lend_levels(effect, {"a": Level(0.5)})
+
+        await _play_one_frame(effect)
+
+        assert dim.send_frame.call_args.args[0] == [
+            (7, 8, 30000, 3500),
+            (7, 8, 15000, 3500),
+            (7, 8, 10000, 3500),
+        ]
+        assert full.send_frame.call_args.args[0] == [
+            (7, 8, 60000, 3500),
+            (7, 8, 30000, 3500),
+            (7, 8, 20000, 3500),
+        ]
+
+    async def test_a_full_level_sends_the_very_frame_drawn(self) -> None:
+        frame = [(1, 2, 3, 3500)]
+        effect = _DirectFrameEffect()
+        effect.generate_protocol_frame = lambda _ctx: frame  # type: ignore[method-assign]
+        writer = _canvas(1)
+        effect._animators = [writer]
+        effect.participants = [_participant("a")]
+        lend_levels(effect, {"a": Level()})
+
+        await _play_one_frame(effect)
+
+        assert writer.send_frame.call_args.args[0] is frame
+
+    async def test_a_participant_without_a_level_starts_up_as_drawn(self) -> None:
+        """An effect performed without a Conductor has no levels."""
+        effect = ConcreteFrameEffect(fps=100.0)
+        color = HSBK(hue=10, saturation=1, brightness=0.8, kelvin=3500)
+        effect.from_poweroff_hsbk = AsyncMock(return_value=color)
+
+        assert await effect._startup_color(_participant("a")) is color
+
+    async def test_the_last_frame_is_the_scaled_one(self) -> None:
+        effect = ConcreteFrameEffect(fps=100.0)
+        effect._animators = [_canvas(2)]
+        effect.participants = [_participant("a")]
+        lend_levels(effect, {"a": Level(0.25)})
+
+        await _play_one_frame(effect)
+
+        frame = last_frame(effect, "a")
+        assert frame is not None
+        assert [c.brightness for c in frame] == [pytest.approx(0.2)] * 2
+        assert [c.hue for c in frame] == [180, 180]
+
+    async def test_a_light_that_was_off_starts_at_its_level(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The startup color is the effect's own, so it is scaled too."""
+        monkeypatch.setattr("lifx.effects.base.POWER_ON_SETTLE_DELAY", 0)
+        effect = ConcreteFrameEffect(fps=100.0, duration=0.01)
+        effect.from_poweroff_hsbk = AsyncMock(return_value=effect.frame_color)  # type: ignore[method-assign]
+        light = _participant("a")
+        light.get_power = AsyncMock(return_value=0)
+        light.set_color = AsyncMock()
+        light.set_power = AsyncMock()
+        light._clamp_color.side_effect = lambda color: color
+        lend_levels(effect, {"a": Level(0.5)})
+
+        await effect.async_perform([light])
+
+        assert light.set_color.call_args.args[0].brightness == pytest.approx(0.4)

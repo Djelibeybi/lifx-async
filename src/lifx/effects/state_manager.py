@@ -10,18 +10,22 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 from lifx.devices.component.effect_support import (
+    component_positions,
     reinstate_stored_colors,
     restore_component,
     stored_colors_snapshot,
 )
 from lifx.devices.component.light import ComponentMatrixLight
+from lifx.devices.component.state import is_dark
 from lifx.devices.light import wait_until_off
 from lifx.devices.matrix import MatrixLight
 from lifx.devices.multizone import MultiZoneLight
 from lifx.effects.const import COLOR_UPDATE_SETTLE_DELAY, ZONE_UPDATE_SETTLE_DELAY
+from lifx.effects.level import scale_colors
 from lifx.effects.models import PreState
 from lifx.protocol.protocol_types import (
     MultiZoneApplicationRequest,
@@ -37,6 +41,97 @@ _LOGGER = logging.getLogger(__name__)
 
 # Seconds after a restore during which a capture returns the restored prestate.
 DEFAULT_SETTLE_WINDOW = 5.0
+
+
+def prestate_at(
+    light: Light,
+    component: ComponentName | None,
+    prestate: PreState,
+    brightness: float | None,
+) -> PreState:
+    """The prior state with its brightest color at a brightness set meanwhile.
+
+    A level set while an effect ran is the brightness its caller last asked
+    of the participant, so the original colors come back at it. They are all
+    scaled alike, which keeps their brightness relative to each other.
+
+    The brightest color comes from every zone or pixel of a whole light,
+    because ``prestate.color`` is only the first one, and from a light
+    component's own cells. The stored colors of a light component that was
+    lit are scaled with the colors it gets back. A participant that was dark
+    is left as captured, and so are the stored colors of a dark component.
+
+    Args:
+        light: The light the state was captured from
+        component: The light component to scale, or None for the whole light
+        prestate: The state captured before the effect
+        brightness: The level last set during the run, or None if none was
+
+    Returns:
+        ``prestate`` itself if no level was set, otherwise a scaled copy
+    """
+    if brightness is None:
+        return prestate
+    # A brightness write ends the current theme or mood, and this is one.
+    prestate = replace(prestate, _paint_record=None)
+
+    if component is not None:
+        if not prestate.tile_colors:
+            return prestate  # its colors are unknown, so none are restored
+        owner = cast("ComponentMatrixLight", light)
+        tile, *others = prestate.tile_colors
+        cells = component_positions(owner, component)
+        brightest = max(tile[position].brightness for position in cells)
+        if brightest == 0:
+            return prestate
+        scale = brightness / brightest
+        scaled = list(tile)
+        for position in cells:
+            scaled[position] = scale_colors([tile[position]], scale)[0]
+        return replace(
+            prestate,
+            tile_colors=[scaled, *others],
+            stored_colors=_scaled_stored(owner, prestate, (component,), scale),
+        )
+
+    brightest = light._prior_brightness(prestate)
+    if brightest == 0:
+        return prestate
+    scale = brightness / brightest
+    zones, tiles = prestate.zone_colors, prestate.tile_colors
+    return replace(
+        prestate,
+        color=scale_colors([prestate.color], scale)[0],
+        zone_colors=None if zones is None else scale_colors(zones, scale),
+        tile_colors=(
+            None if tiles is None else [scale_colors(tile, scale) for tile in tiles]
+        ),
+        stored_colors=_scaled_stored(
+            cast("ComponentMatrixLight", light),
+            prestate,
+            cast("tuple[ComponentName, ...]", tuple(prestate.stored_colors or ())),
+            scale,
+        ),
+    )
+
+
+def _scaled_stored(
+    light: ComponentMatrixLight,
+    prestate: PreState,
+    components: tuple[ComponentName, ...],
+    scale: float,
+) -> dict[str, list[HSBK] | None] | None:
+    """Stored colors, with those of each lit light component named scaled."""
+    if prestate.stored_colors is None or not prestate.tile_colors:
+        return prestate.stored_colors
+    stored = dict(prestate.stored_colors)
+    tile = prestate.tile_colors[0]
+    for name in components:
+        colors = stored[name]
+        cells = [tile[position] for position in component_positions(light, name)]
+        if colors is not None and not is_dark(cells):
+            stored[name] = scale_colors(colors, scale)
+    return stored
 
 
 class DeviceStateManager:

@@ -61,6 +61,16 @@ A whole-light effect and a light component effect never share a light
 component: the newest wins, and a whole-light effect that loses one light
 component moves onto the other and stays there.
 
+**Level**:
+What counts as full brightness for one effect participant while a software
+effect that draws frames runs on it. The light shows the brightness the effect
+draws multiplied by the level, so zones and pixels keep their brightness
+relative to each other. It starts at full, can fade, and belongs to the
+participant rather than the effect: it passes to an effect that replaces the
+first, and moves with a whole-light effect onto a light component. Changing it
+during a run also sets the brightness the participant is restored at.
+_Avoid_: brightness (alone, for this), dimming factor.
+
 **Device type**:
 The shape an effect participant presents to a software effect, used to say which
 effects suit it: a single light, a multizone strip, a matrix, or a Mirror. A Mirror

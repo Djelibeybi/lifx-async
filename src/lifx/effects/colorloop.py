@@ -18,7 +18,14 @@ from lifx.color import HSBK
 from lifx.const import KELVIN_NEUTRAL
 from lifx.devices.base import Connectivity
 from lifx.effects.base import LIFXEffect
-from lifx.effects.frame_effect import FrameContext, FrameEffect
+from lifx.effects.const import MIN_VISIBLE_BRIGHTNESS
+from lifx.effects.frame_effect import (
+    FrameContext,
+    FrameEffect,
+    writer_participant,
+)
+from lifx.effects.level import Level, scale_colors, scale_frame
+from lifx.effects.models import participant_key
 
 if TYPE_CHECKING:
     from lifx.devices.light import Light
@@ -36,11 +43,34 @@ class _Schedule:
         hold_version: The tile's held colours when it was last written
         streamed: True while the tile is streamed frame by frame, so the next
             step must be written as soon as the stream ends
+        levels: The version of each level the last write was scaled by, so a
+            level changed since is written promptly
+        step: The step last written
+        color_from: Elapsed seconds at which that step's color began to change
+        color_to: Elapsed seconds at which that step's color is reached
+        resumes: True if the last write stopped early for a level, so the
+            next one takes the step's color the rest of the way
     """
 
     next_at: float = 0.0
     hold_version: int = -1
     streamed: bool = True
+    levels: dict[Level, int] = dataclasses.field(default_factory=dict)
+    step: int = -1
+    color_from: float = 0.0
+    color_to: float = 0.0
+    resumes: bool = False
+
+
+def _between(start: HSBK, end: HSBK, progress: float) -> HSBK:
+    """The color the firmware shows part-way through a transition."""
+    turn = (end.hue - start.hue + 180) % 360 - 180  # the short way round
+    return HSBK(
+        hue=(start.hue + turn * progress) % 360,
+        saturation=start.saturation + (end.saturation - start.saturation) * progress,
+        brightness=start.brightness + (end.brightness - start.brightness) * progress,
+        kelvin=round(start.kelvin + (end.kelvin - start.kelvin) * progress),
+    )
 
 
 def _on_thread(light: Light) -> bool:
@@ -70,6 +100,12 @@ class EffectColorloop(FrameEffect):
     component as far through its fade as it will be when the step ends, so
     the firmware follows that fade a step at a time; no write turns colour
     loop's hue further than ``change``.
+
+    Each write is scaled by the level its participant has when the write ends,
+    so the firmware follows a fading level as it follows the hue. A level that
+    changes part-way through a step is written at once, and a fade that ends
+    part-way through one gets a write that ends with it; a further write then
+    takes the color the rest of the way.
 
     With ``palette``, it steps through those colours instead, one per step,
     each light starting one colour further on unless synchronised. With a
@@ -202,6 +238,8 @@ class EffectColorloop(FrameEffect):
         self._direction: int = 1
         self._schedules: dict[object, _Schedule] = {}
         self._writes: dict[object, asyncio.Task[None]] = {}
+        # Stands in for the level of a participant that has none
+        self._full_level = Level()
 
     @property
     def name(self) -> str:
@@ -280,38 +318,87 @@ class EffectColorloop(FrameEffect):
 
         now = ctx.elapsed_s
         version = writer.hold_version if slot else 0
+        level = self._level(idx, writer)
+        levels = self._levels_sent_with(writer) if slot else [level]
+        changed = any(
+            level.version != schedule.levels.get(level, 0) for level in levels
+        )
         if (
             not schedule.streamed
             and now < schedule.next_at
             and version == schedule.hold_version
+            and not changed
         ):
             if slot:
                 writer.stage(frame)
             return
 
-        step_ends_at = (int(now // self._step) + 1) * self._step
+        frame_time = 1 / self.fps
+        step = int(now // self._step)
+        step_ends_at = (step + 1) * self._step
         ends_at = step_ends_at
+        deadline = None
         if slot:
             # One transition per tile: end no later than another slot's fade,
             # then write again, so neither fade is stretched.
             deadline = writer.slot_deadline(self._animators)
-            if deadline is not None and 1 / self.fps <= deadline < ends_at - now:
+            if deadline is not None and frame_time <= deadline < ends_at - now:
                 ends_at = now + deadline
+
+        if step == schedule.step and not schedule.streamed:
+            color_from, color_to = schedule.color_from, schedule.color_to
+        else:
+            color_from = now
+            color_to = step_ends_at
+            if self.transition is not None:
+                color_to = now + max(self.transition, frame_time)
+
+        # A level part-way through a fade, or changed since the last write,
+        # has a write of its own: the light runs one transition at a time.
+        fades = [
+            fade_ends_at
+            for level in levels
+            if (fade_ends_at := level.ends_at - self._started_at) > now
+        ]
+        for_level = bool(fades) or (changed and not schedule.streamed)
+        if for_level:
+            ends_at = min(ends_at, max(min(fades, default=now), now + frame_time))
+            if self.transition is not None and color_to > now:
+                ends_at = min(ends_at, max(color_to, now + frame_time))
+
         duration = ends_at - now
-        if self.transition is not None:
-            # A shortened write never runs past the fade it was shortened for.
-            duration = (
-                self.transition
-                if ends_at == step_ends_at
-                else min(self.transition, duration)
-            )
-        target = self.generate_frame(dataclasses.replace(ctx, elapsed_s=ends_at))
+        if self.transition is not None and not for_level:
+            if schedule.resumes and step == schedule.step:
+                if color_to > now:
+                    duration = min(duration, color_to - now)
+            elif ends_at == step_ends_at:
+                duration = self.transition
+            else:
+                # A shortened write never runs past the fade it was shortened for.
+                duration = min(self.transition, duration)
+
+        if for_level and (self.palette is not None or self.transition is not None):
+            # The step's color is drawn for its two ends only.
+            progress = min(1.0, (ends_at - color_from) / (color_to - color_from))
+            target = [
+                _between(start, end, progress)
+                for start, end in zip(
+                    self._draw_at(ctx, step * self._step),
+                    self._draw_at(ctx, step_ends_at),
+                )
+            ]
+        else:
+            target = self._draw_at(ctx, ends_at)
+        scale = level.at(self._started_at + ends_at)
+
         if slot:
             # The slot's fade starts from the colour of the moment.
             writer.stage(frame)
             target_frame = [color.as_tuple() for color in target]
             if idx < len(self.participants):
                 target_frame = self.participants[idx]._clamp_frame(target_frame)
+            if scale != 1.0:
+                target_frame = scale_frame(target_frame, scale)
             duration_ms = round(duration * 1000)
             if staged:
                 writer.stage(target_frame, settled=True, duration_ms=duration_ms)
@@ -322,10 +409,46 @@ class EffectColorloop(FrameEffect):
             if stats.gated:
                 return  # Still due: the next frame tries again
         else:
-            self._write_color(writer, self.participants[idx], target[0], duration)
+            color = target[0] if scale == 1.0 else scale_colors(target[:1], scale)[0]
+            self._write_color(writer, self.participants[idx], color, duration)
+
         schedule.next_at = ends_at
+        if (
+            for_level
+            and ends_at >= color_to
+            and max(fades, default=now) <= ends_at
+            and not (slot and (deadline is not None or writer.hold_remaining > 0))
+        ):
+            # Nothing is left to change before the next step.
+            schedule.next_at = step_ends_at
         schedule.hold_version = version
         schedule.streamed = False
+        schedule.levels = {level: level.version for level in levels}
+        schedule.step = step
+        schedule.color_from = color_from
+        schedule.color_to = color_to
+        schedule.resumes = for_level
+
+    def _draw_at(self, ctx: FrameContext, elapsed_s: float) -> list[HSBK]:
+        """Draw a participant's colors for another moment."""
+        return self.generate_frame(dataclasses.replace(ctx, elapsed_s=elapsed_s))
+
+    def _level(self, idx: int, writer: object) -> Level:
+        """The level of the participant a writer draws, full if it has none."""
+        if idx < len(self.participants):
+            light = self.participants[idx]
+            level = self._levels.get(participant_key(light, writer_participant(writer)))
+            if level is not None:
+                return level
+        return self._full_level
+
+    def _levels_sent_with(self, writer: AnimatorWriter) -> list[Level]:
+        """The level of every participant of this effect on a writer's tile."""
+        return [
+            self._level(idx, other)
+            for idx, other in enumerate(self._animators)
+            if writer.shares_tile_with(other)
+        ]
 
     def _writer_closed(self, writer: object) -> None:
         """Cancel the colour write of a writer that left the run.
@@ -496,7 +619,7 @@ class EffectColorloop(FrameEffect):
             List of HSBK colors, one per participant
         """
 
-        async def get_color_for_light(light: Light) -> HSBK:
+        async def get_color_for_light(light: Light, level: float) -> HSBK:
             """Get color for a single light."""
             # Determine fallback brightness based on effect configuration
             fallback_brightness = (
@@ -504,13 +627,27 @@ class EffectColorloop(FrameEffect):
             )
 
             # Use base class method for consistent color fetching with brightness safety
-            return await self.fetch_light_color(
-                light, fallback_brightness=fallback_brightness
+            if level == 1.0:
+                return await self.fetch_light_color(
+                    light, fallback_brightness=fallback_brightness
+                )
+            # The light still shows the last effect's colors at its level.
+            # Every write is scaled by the level again, so work out the
+            # brightness at full, or the light would be dimmed twice.
+            color = await self.fetch_light_color(
+                light,
+                fallback_brightness=fallback_brightness * level,
+                min_brightness=MIN_VISIBLE_BRIGHTNESS * level,
             )
+            return scale_colors([color], 1 / level)[0]
 
         # Fetch colors for all lights concurrently
+        levels = self._setup_levels or [1.0] * len(participants)
         colors = await asyncio.gather(
-            *(get_color_for_light(light) for light in participants)
+            *(
+                get_color_for_light(light, level)
+                for light, level in zip(participants, levels)
+            )
         )
 
         return list(colors)

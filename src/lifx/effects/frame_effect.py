@@ -16,13 +16,14 @@ import copy
 import logging
 import time
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from lifx.animation.animator import AnimatorWriter
 from lifx.color import HSBK
 from lifx.effects.base import LIFXEffect
+from lifx.effects.level import Level, scale_colors, scale_frame
 from lifx.effects.models import ParticipantKey, participant_key
 
 if TYPE_CHECKING:
@@ -136,6 +137,10 @@ class FrameEffect(LIFXEffect):
     Mirror's one participant: the loop draws one frame for them, from one
     simulation, and both rings show it.
 
+    The brightness an effect draws is a fraction of full. Each participant
+    has its own full, its level, and the loop scales what the effect drew by
+    it, so an effect draws every participant the same way whatever its level.
+
     Attributes:
         fps: Frames per second
         duration: Effect duration in seconds, or None for infinite
@@ -191,6 +196,16 @@ class FrameEffect(LIFXEffect):
         self._stop_event = asyncio.Event()
         self._animators: list[AnimatorWriter] = []
         self._last_frames: dict[ParticipantKey, list[HSBK]] = {}
+        # The level each of those frames was sent at, where it was not full
+        self._last_frame_levels: dict[ParticipantKey, float] = {}
+        # Each participant's level, shared with its Conductor; one that has
+        # none draws at full
+        self._levels: dict[ParticipantKey, Level] = {}
+        # When the frame loop started, on the clock levels fade by
+        self._started_at = 0.0
+        # The level each light async_setup() is given was last drawn at, in
+        # the same order, so a color read from it can be told from full
+        self._setup_levels: list[float] = []
         # Cache for HSBK frame from default generate_protocol_frame()
         # Allows _last_frames tracking without coupling to the loop
         self._last_generated_hsbk: list[HSBK] | None = None
@@ -298,6 +313,17 @@ class FrameEffect(LIFXEffect):
         state = self._set_aside.pop(old, None)
         if state is not None:
             self._set_aside[new] = state
+        level = self._levels.pop(cast("ParticipantKey", old), None)
+        if level is not None:
+            self._levels[cast("ParticipantKey", new)] = level
+
+    async def _startup_color(self, light: Light) -> HSBK:
+        """The startup color, scaled by the light's level as its frames are."""
+        color = await super()._startup_color(light)
+        level = self._levels.get(participant_key(light))
+        if level is None:
+            return color
+        return scale_colors([color], level.at(time.monotonic()))[0]
 
     async def async_setup(self, _participants: list[Light]) -> None:
         """Optional setup hook called before the frame loop starts.
@@ -324,6 +350,7 @@ class FrameEffect(LIFXEffect):
         self._stop_event.clear()
         frame_interval = 1.0 / self._fps
         start_time = time.monotonic()
+        self._started_at = start_time
 
         while not self._stop_event.is_set():
             frame_start = time.monotonic()
@@ -358,7 +385,12 @@ class FrameEffect(LIFXEffect):
             indices = {key: index for index, key in enumerate(dict.fromkeys(draw_keys))}
             drawn: dict[
                 object,
-                tuple[list[tuple[int, int, int, int]], list[HSBK] | None, FrameContext],
+                tuple[
+                    list[tuple[int, int, int, int]],
+                    list[HSBK] | None,
+                    FrameContext,
+                    float,
+                ],
             ] = {}
 
             # Generate and send frames for each device
@@ -366,7 +398,7 @@ class FrameEffect(LIFXEffect):
                 key = draw_keys[idx]
                 if key in drawn:
                     # The other ring of a whole-light Mirror: the same frame
-                    protocol_frame, hsbk, ctx = drawn[key]
+                    protocol_frame, hsbk, ctx, scale = drawn[key]
                 else:
                     self._draw_as(key, draw_keys)
                     ctx = FrameContext(
@@ -384,16 +416,24 @@ class FrameEffect(LIFXEffect):
                     if idx < len(participants):
                         # Frames are the library's own colors: clamp, not refuse
                         protocol_frame = participants[idx]._clamp_frame(protocol_frame)
+                    # Scaled here, not by each effect, so every effect has
+                    # levels however it draws. A full level costs nothing.
+                    level = self._levels.get(cast("ParticipantKey", key))
+                    scale = 1.0 if level is None else level.at(frame_start)
+                    if scale != 1.0:
+                        protocol_frame = scale_frame(protocol_frame, scale)
                     # Populated by the default generate_protocol_frame, None
                     # for direct overrides; always cleared so no stale frame
                     # leaks across iterations
                     hsbk = self._last_generated_hsbk
                     self._last_generated_hsbk = None
-                    drawn[key] = (protocol_frame, hsbk, ctx)
+                    drawn[key] = (protocol_frame, hsbk, ctx, scale)
 
                 # Track HSBK frame for state restoration
                 if idx < len(participants) and hsbk is not None:
-                    self._last_frames[cast("ParticipantKey", frame_keys[idx])] = hsbk
+                    frame_key = cast("ParticipantKey", frame_keys[idx])
+                    self._last_frames[frame_key] = hsbk
+                    self._last_frame_levels[frame_key] = scale
 
                 self._deliver(idx, animator, protocol_frame, ctx, idx in staged)
 
@@ -423,7 +463,8 @@ class FrameEffect(LIFXEffect):
         Args:
             idx: The writer's index among the borrowed writers
             writer: The borrowed writer
-            frame: The protocol-ready frame drawn for this participant
+            frame: The protocol-ready frame drawn for this participant,
+                already scaled by its level
             ctx: The frame context the frame was drawn with
             staged: True if a later writer sends this writer's tile
         """
@@ -477,6 +518,21 @@ def add_writers(effect: FrameEffect, writers: list[AnimatorWriter]) -> None:
     effect._animators.extend(writers)
 
 
+def lend_levels(effect: FrameEffect, levels: Mapping[ParticipantKey, Level]) -> None:
+    """Give a frame effect the level of each participant about to join it."""
+    effect._levels.update(levels)
+
+
+def note_setup_levels(effect: FrameEffect, levels: list[float]) -> None:
+    """Tell a frame effect the levels its lights show as it sets up."""
+    effect._setup_levels = levels
+
+
+def drop_level(effect: FrameEffect, key: ParticipantKey) -> None:
+    """Forget the level of a participant that left a frame effect."""
+    effect._levels.pop(key, None)
+
+
 def drop_participant(effect: FrameEffect, idx: int) -> None:
     """Remove one participant from a frame effect and close its writer."""
     if idx < len(effect._animators):
@@ -495,10 +551,18 @@ def replace_writer(effect: FrameEffect, idx: int, writer: AnimatorWriter) -> Non
 
 
 def rename_participant(effect: FrameEffect, old: object, new: object) -> None:
-    """Carry a participant's simulation over to the key it draws as now."""
+    """Carry a participant's simulation and level over to its new key."""
     effect._rename_participant(old, new)
 
 
 def last_frame(effect: FrameEffect, key: ParticipantKey) -> list[HSBK] | None:
-    """The most recent HSBK frame a frame effect drew for a participant."""
-    return effect._last_frames.get(key)
+    """The most recent HSBK frame a frame effect sent to a participant.
+
+    The effect's own colors are kept each frame and scaled by the level they
+    were sent at only when asked for, so the frame loop builds no colors.
+    """
+    frame = effect._last_frames.get(key)
+    level = effect._last_frame_levels.get(key, 1.0)
+    if frame is None or level == 1.0:
+        return frame
+    return scale_colors(frame, level)

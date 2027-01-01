@@ -113,7 +113,7 @@ class LIFXEffect(ABC):
                 if not is_on:
                     if not isinstance(light, MatrixLight):
                         # Set the startup colour immediately, then power on
-                        startup_color = await self.from_poweroff_hsbk(light)
+                        startup_color = await self._startup_color(light)
                         await light.set_color(
                             light._clamp_color(startup_color), duration=0
                         )
@@ -135,6 +135,10 @@ class LIFXEffect(ABC):
 
         # Call subclass implementation
         await self.async_play()
+
+    async def _startup_color(self, light: Light) -> HSBK:
+        """The color written to a light before it powers on for the effect."""
+        return await self.from_poweroff_hsbk(light)
 
     @abstractmethod
     async def async_play(self) -> None:

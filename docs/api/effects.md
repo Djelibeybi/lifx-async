@@ -48,7 +48,7 @@ else:
     print("No effect running")
 ```
 
-#### `start(effect: LIFXEffect, participants: list[Light]) -> None`
+#### `start(effect, participants, *, enable_thread=False, brightness=None) -> None`
 
 Start an effect on one or more lights.
 
@@ -57,10 +57,16 @@ Captures current light state, powers on if needed, and launches the effect. Stat
 **Parameters:**
 
 - `effect` (LIFXEffect): The effect instance to execute
-- `participants` (`list[Light]`): List of Light instances to apply effect to
+- `participants` (`Sequence[Light | LightComponent]`): Lights and light components to apply the effect to
+- `enable_thread` (bool): Stream frames to lights evidenced as Thread anyway (default `False`)
+- `brightness` (`float | Sequence[float] | None`): The [level](#brightness-levels) each participant
+  starts at: one for all of them, or one for each in the same order. By default a participant keeps
+  the level of the effect this one replaces on it, and any other starts at 1.0
 
 **Raises:**
 
+- `ValueError`: If a level is not more than 0 and at most 1, the number of levels is not the number
+  of participants, or the effect draws no frames. Nothing has changed on any light
 - `LifxTimeoutError`: If light state capture times out
 - `LifxDeviceNotFoundError`: If light becomes unreachable
 
@@ -69,13 +75,16 @@ Captures current light state, powers on if needed, and launches the effect. Stat
 ```python
 effect = EffectPulse(mode='blink', cycles=5)
 await conductor.start(effect, [light1, light2])
+
+# Each light at its own level
+await conductor.start(EffectAurora(), [light1, light2], brightness=[0.4, 0.9])
 ```
 
 #### `stop(lights: list[Light]) -> None`
 
 Stop effects and restore light state.
 
-Halts any running effects on the specified lights and restores them to their pre-effect state (power, color, zones).
+Halts any running effects on the specified lights and restores them to their pre-effect state (power, color, zones). A light whose level `set_brightness()` changed gets its colors back at the last level set.
 
 **Parameters:**
 
@@ -91,19 +100,26 @@ await conductor.stop([light1, light2])
 await conductor.stop(group.lights)
 ```
 
-#### `add_lights(effect: LIFXEffect, lights: list[Light]) -> None`
+#### `add_lights(effect, lights, *, enable_thread=False, brightness=None) -> None`
 
 Add lights to a running effect without restarting it. Captures state, creates animators (for FrameEffects), and registers lights as participants. Incompatible or already-running lights are skipped.
 
 **Parameters:**
 
 - `effect` (LIFXEffect): The effect to add lights to (must already be running)
-- `lights` (`list[Light]`): List of lights to add
+- `lights` (`Sequence[Light | LightComponent]`): Lights and light components to add
+- `enable_thread` (bool): Stream frames to lights evidenced as Thread anyway (default `False`)
+- `brightness` (`float | Sequence[float] | None`): The [level](#brightness-levels) each added light
+  starts at, as in `start()`. A light already running this effect is skipped and keeps its level
+
+**Raises:**
+
+- `ValueError`: If `brightness` is refused, as in `start()`
 
 **Example:**
 
 ```python
-await conductor.add_lights(effect, [new_light])
+await conductor.add_lights(effect, [new_light], brightness=0.5)
 ```
 
 #### `remove_lights(lights: list[Light], restore_state: bool = True) -> None`
@@ -125,9 +141,39 @@ await conductor.remove_lights([light1])
 await conductor.remove_lights([light2], restore_state=False)
 ```
 
+#### `set_brightness(light, brightness: float, duration: float = 0.0) -> None`
+
+Set one participant's [level](#brightness-levels) while its effect runs. The effect carries on, and other participants are not affected. Returns once the change is set up, without waiting for a fade.
+
+**Parameters:**
+
+- `light` (`Light | LightComponent`): The participant to change. It must itself be a participant: a light component that a whole-light effect draws on is not one
+- `brightness` (float): The level, more than 0 and at most 1
+- `duration` (float): Seconds to fade over (default `0.0`, from the next frame)
+
+**Raises:**
+
+- `ValueError`: If `brightness` or `duration` is out of range
+- `RuntimeError`: If no effect that draws frames runs on the participant itself on this Conductor
+
+**Example:**
+
+```python
+await conductor.set_brightness(light, 0.3)
+await conductor.set_brightness(light, 0.8, duration=5)
+```
+
+#### `brightness(light) -> float | None`
+
+Return a participant's [level](#brightness-levels) now, part-way through a fade too. Returns `None` if no effect that draws frames runs on the participant itself.
+
+**Parameters:**
+
+- `light` (`Light | LightComponent`): The participant to query
+
 #### `get_last_frame(light: Light) -> list[HSBK] | None`
 
-Return the most recent HSBK frame sent to a device. For frame-based effects, returns the list of HSBK colors from the most recent `generate_frame()` call. Returns `None` if no frame-based effect is running on the device.
+Return the most recent HSBK frame sent to a device. For frame-based effects, returns the list of HSBK colors from the most recent `generate_frame()` call, scaled by the participant's level. Returns `None` if no frame-based effect is running on the device.
 
 **Parameters:**
 
@@ -146,6 +192,17 @@ if colors:
     print(f"Average brightness: {avg_brightness:.1%}")
 ```
 
+### Brightness Levels
+
+A participant's level is what counts as full brightness for it. What the light is sent is the brightness the effect draws multiplied by the level, so zones and pixels keep their brightness relative to each other.
+
+- A fade follows the half-sine curve that `Light.set_brightness()` uses.
+- The effect ending restores the original colors with the brightest at the last level given to `set_brightness()`, or the level a fade was heading for. A starting level alone does not change what is restored.
+- An effect that replaces another on the same participant keeps its level, its fade and the brightness to restore. An effect without frames, such as `EffectPulse`, passes them on to the next effect.
+- A light component that takes over its share of a whole-light effect keeps the whole light's level, fade and brightness to restore, and so does the effect as it moves onto the other component. A whole light that takes over component effects starts at 1.0.
+
+See [Brightness While an Effect Runs](../user-guide/effects.md#brightness-while-an-effect-runs) for examples.
+
 ### State Management
 
 The conductor automatically handles:
@@ -153,7 +210,7 @@ The conductor automatically handles:
 1. **State Capture**: Power state, current color (HSBK), and multizone colors (if applicable)
 2. **Power Management**: Powers on devices if needed for effect visibility
 3. **Effect Execution**: Runs effect logic on all participants
-4. **State Restoration**: Restores all captured state after effect completes
+4. **State Restoration**: Restores all captured state after effect completes, at the brightness last given to `set_brightness()` if any
 
 ### Timing Considerations
 
@@ -329,6 +386,8 @@ Generate a frame of colors for one device. Called once per device per frame. **O
 
 - `list[HSBK]`: Colors matching `ctx.pixel_count`
 
+Draw as if every participant were at full brightness. The frame loop scales the frame by the participant's [level](#brightness-levels), including when a subclass overrides `generate_protocol_frame()`.
+
 #### `async_setup(participants: list[Light]) -> None`
 
 Optional hook called before the frame loop starts. Override to perform async setup like fetching initial colors.
@@ -502,6 +561,10 @@ Pass `palette=` to step through those colours instead of turning the hue;
 `period` then becomes the seconds for one pass through the palette. With a
 palette, `spread` acts only as an on/off switch (non-zero offsets each light's
 starting colour, zero starts them together) and `change` is ignored.
+
+Each write is scaled by the [level](#brightness-levels) due when the write ends.
+A level changed part-way through a step is written at once, and a fade that ends
+part-way through one gets a write that ends with it.
 
 ::: lifx.effects.EffectColorloop
     options:
