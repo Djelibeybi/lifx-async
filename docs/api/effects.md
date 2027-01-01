@@ -173,7 +173,7 @@ Return a participant's [level](#brightness-levels) now, part-way through a fade 
 
 #### `get_last_frame(light: Light) -> list[HSBK] | None`
 
-Return the most recent HSBK frame sent to a device. For frame-based effects, returns the list of HSBK colors from the most recent `generate_frame()` call, scaled by the participant's level. Returns `None` if no frame-based effect is running on the device.
+Return the most recent HSBK frame sent to a device. For frame-based effects, returns the list of HSBK colors from the most recent `generate_frame()` call whose frame was sent, scaled by the participant's level. A frame held back because the device is still busy is not reported. For `EffectColorloop`, which writes once per step, it is the color of the moment. Returns `None` if no frame-based effect is running on the device, or none of its frames has been sent yet.
 
 **Parameters:**
 

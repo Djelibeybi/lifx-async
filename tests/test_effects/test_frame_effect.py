@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from lifx.animation.animator import AnimatorStats
 from lifx.color import HSBK
 from lifx.effects.base import LIFXEffect
 from lifx.effects.frame_effect import (
@@ -455,6 +456,9 @@ def _participant(serial: str) -> MagicMock:
 def _canvas(pixels: int) -> MagicMock:
     writer = MagicMock(pixel_count=pixels, canvas_width=pixels, canvas_height=1)
     writer.wraps = False
+    writer.draws_slot = False
+    writer.duration_ms = 15
+    writer.send_frame.return_value = AnimatorStats(packets_sent=1, total_time_ms=0.0)
     return writer
 
 

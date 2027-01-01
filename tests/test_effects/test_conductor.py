@@ -1351,6 +1351,97 @@ class TestTakingOver:
             assert max(_values(await _colors(zoned))) == pytest.approx(0.4, abs=1e-4)
 
 
+@pytest.mark.emulator
+class TestTheLastFrameIsTheOneSent:
+    """get_last_frame() never reports a frame or level the light did not get."""
+
+    @staticmethod
+    def _gate(patch: pytest.MonkeyPatch) -> None:
+        """Hold every frame back, as a light still busy with the last one does."""
+        patch.setattr(
+            AnimatorWriter,
+            "send_frame",
+            lambda *_args, **_kwargs: AnimatorStats(0, 0.0, gated=True),
+        )
+
+    async def _last(
+        self, conductor: Conductor, parts: Sequence[Participant], level: float
+    ) -> None:
+        """Wait until every participant's last frame is at a level."""
+        for _ in range(200):
+            frames = [conductor.get_last_frame(part) for part in parts]
+            if all(
+                frame and frame[0].brightness == pytest.approx(level, abs=1e-4)
+                for frame in frames
+            ):
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"the last frames never reached {level}")
+
+    @pytest.mark.parametrize("product", ["bulb", "ceiling_device"])
+    async def test_a_gated_frame_is_not_reported(
+        self, request, product: str, effect_clock: EffectClock
+    ) -> None:
+        """Nor is one a light component only staged for the gated sender."""
+        light = request.getfixturevalue(product)
+        parts = [light] if product == "bulb" else [light.uplight, light.downlight]
+        conductor = Conductor()
+        async with _open(light):
+            await conductor.start(_Flat(0.6), parts)
+            await self._last(conductor, parts, 0.6)
+            with pytest.MonkeyPatch.context() as patch:
+                self._gate(patch)
+                for part in parts:
+                    await conductor.set_brightness(part, 0.5)
+                await asyncio.sleep(0.1)  # several frames, all held back
+
+                for part in parts:
+                    frame = conductor.get_last_frame(part)
+                    assert frame is not None
+                    assert frame[0].brightness == pytest.approx(0.6)
+
+            await self._last(conductor, parts, 0.3)
+            await conductor.stop(parts)
+
+    async def test_nothing_is_reported_before_the_first_frame_is_sent(
+        self, bulb, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conductor = Conductor()
+        effect = _Ramp()
+        async with _open(bulb):
+            self._gate(monkeypatch)
+            await conductor.start(effect, [bulb])
+            await asyncio.sleep(0.1)
+
+            assert effect.contexts
+            assert conductor.get_last_frame(bulb) is None
+            await conductor.stop([bulb])
+
+    async def test_a_colorloop_level_is_reported_once_it_is_written(
+        self, ceiling_device, effect_clock: EffectClock
+    ) -> None:
+        """The color is the moment's, as the light fades between its writes."""
+        conductor = Conductor()
+        parts = [ceiling_device.downlight]
+        async with _open(ceiling_device):
+            await conductor.start(
+                EffectColorloop(period=60, change=60, brightness=0.8), parts
+            )
+            await self._last(conductor, parts, 0.8)
+            with pytest.MonkeyPatch.context() as patch:
+                self._gate(patch)
+                await conductor.set_brightness(parts[0], 0.5)
+                await asyncio.sleep(0.15)
+                frame = conductor.get_last_frame(parts[0])
+                assert frame is not None
+                assert frame[0].brightness == pytest.approx(0.8)
+            await asyncio.sleep(0.15)
+            effect_clock.advance(0.1)
+
+            await self._last(conductor, parts, 0.4)
+            await conductor.stop(parts)
+
+
 class _Writes:
     """The color writes colorloop makes to a bulb, as (brightness, duration)."""
 

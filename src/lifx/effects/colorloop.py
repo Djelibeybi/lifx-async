@@ -303,6 +303,7 @@ class EffectColorloop(FrameEffect):
                 sent_at = self._started_at + ctx.elapsed_s
                 level = self._level(idx, writer)
                 level.sent_version = level.version
+                self._keep_last_frame(idx, writer)
                 shown = self._shown_by(idx, writer)
                 if shown is not None:
                     shown.send(level.at(sent_at), writer.duration_ms / 1000, sent_at)
@@ -316,6 +317,12 @@ class EffectColorloop(FrameEffect):
             writer.streaming = False
 
         now = ctx.elapsed_s
+        # The light fades between writes, so its last frame is the color of
+        # the moment, at the level the writes so far have brought it to.
+        shown = self._shown_by(idx, writer)
+        self._keep_last_frame(
+            idx, writer, None if shown is None else shown.at(self._started_at + now)
+        )
         version = writer.hold_version if slot else 0
         level = self._level(idx, writer)
         levels = self._levels_sent_with(writer) if slot else [level]
@@ -419,7 +426,6 @@ class EffectColorloop(FrameEffect):
             )
         else:
             color = target[0] if scale == 1.0 else scale_colors(target[:1], scale)[0]
-            shown = self._shown_by(idx, writer)
             sent_version = level.version
 
             def on_send() -> None:

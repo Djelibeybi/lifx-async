@@ -196,7 +196,10 @@ class FrameEffect(LIFXEffect):
         self._stop_event = asyncio.Event()
         self._animators: list[AnimatorWriter] = []
         self._last_frames: dict[ParticipantKey, list[HSBK]] = {}
-        # The level each of those frames was sent at, where it was not full
+        # What each writer drew this frame, and at which level, until it is
+        # known to have been sent and becomes the last frame
+        self._drawn_frames: dict[ParticipantKey, tuple[list[HSBK], float]] = {}
+        # The level each last frame was sent at, where it was not full
         self._last_frame_levels: dict[ParticipantKey, float] = {}
         # Each participant's level, shared with its Conductor; one that has
         # none draws at full
@@ -406,6 +409,8 @@ class FrameEffect(LIFXEffect):
                 ],
             ] = {}
 
+            self._drawn_frames = {}
+
             # Generate and send frames for each device
             for idx, animator in enumerate(animators):
                 key = draw_keys[idx]
@@ -442,11 +447,10 @@ class FrameEffect(LIFXEffect):
                     self._last_generated_hsbk = None
                     drawn[key] = (protocol_frame, hsbk, ctx, scale)
 
-                # Track HSBK frame for state restoration
+                # Kept as the last frame once it is sent
                 if idx < len(participants) and hsbk is not None:
                     frame_key = cast("ParticipantKey", frame_keys[idx])
-                    self._last_frames[frame_key] = hsbk
-                    self._last_frame_levels[frame_key] = scale
+                    self._drawn_frames[frame_key] = (hsbk, scale)
 
                 self._deliver(idx, animator, protocol_frame, ctx, idx in staged)
 
@@ -485,9 +489,46 @@ class FrameEffect(LIFXEffect):
             cast("AnimatorWriter", writer).stage(frame)
             return
         stats = writer.send_frame(frame)
-        if self._levels and not stats.gated:
+        if stats.gated:
+            return
+        for sent_idx, sent in self._sent_with(idx, writer):
+            self._keep_last_frame(sent_idx, sent)
+        if self._levels:
             now = self._started_at + ctx.elapsed_s
             self._note_sent(idx, writer, now, writer.duration_ms / 1000, now)
+
+    def _sent_with(self, idx: int, writer: Any) -> list[tuple[int, Any]]:
+        """Each of this effect's writers whose frame a send carries.
+
+        A light component's writer sends its tile, and with it the frame of
+        every other participant of this effect on the tile.
+        """
+        if not writer.draws_slot:
+            return [(idx, writer)]
+        return [
+            (other_idx, other)
+            for other_idx, other in enumerate(self._animators)
+            if writer.shares_tile_with(other)
+        ]
+
+    def _keep_last_frame(
+        self, idx: int, writer: object, level: float | None = None
+    ) -> None:
+        """Make what a writer drew this frame its participant's last frame.
+
+        Args:
+            idx: The writer's index among the borrowed writers
+            writer: The writer
+            level: The level the light shows it at, or None for the one it
+                was drawn at
+        """
+        if idx >= len(self.participants):
+            return
+        key = participant_key(self.participants[idx], writer_component(writer))
+        drawn = self._drawn_frames.get(key)
+        if drawn is not None:
+            self._last_frames[key] = drawn[0]
+            self._last_frame_levels[key] = drawn[1] if level is None else level
 
     def _level(self, idx: int, writer: object) -> Level:
         """The level of the participant a writer draws, full if it has none."""
@@ -512,9 +553,6 @@ class FrameEffect(LIFXEffect):
     ) -> None:
         """Note the level a sent frame leaves each light it reached showing.
 
-        A light component's writer sends its tile, and with it the frame of
-        every other participant of this effect on the tile.
-
         Args:
             idx: The writer's index among the borrowed writers
             writer: The writer that sent the frame
@@ -522,14 +560,7 @@ class FrameEffect(LIFXEffect):
             duration: Seconds the frame's transition takes
             level_at: The moment whose levels the frame was scaled by
         """
-        reached = [(idx, writer)]
-        if writer.draws_slot:
-            reached = [
-                (other_idx, other)
-                for other_idx, other in enumerate(self._animators)
-                if writer.shares_tile_with(other)
-            ]
-        for other_idx, other in reached:
+        for other_idx, other in self._sent_with(idx, writer):
             level = self._level(other_idx, other)
             level.sent_version = level.version
             shown = self._shown_by(other_idx, other)

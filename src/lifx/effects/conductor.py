@@ -131,10 +131,12 @@ class Conductor(OverlapRules):
         """Return the most recent HSBK frame sent to a device, or None.
 
         For frame-based effects, returns the list of HSBK colors from the
-        most recent call to generate_frame() for this device, scaled by its
-        level as they were sent. Returns None
-        if no effect is running on the device, the effect is not frame-based,
-        no frame has been generated yet, or the effect overrides
+        most recent generate_frame() sent to this device, scaled by its level
+        as they were sent. A frame held back because the device is still busy
+        is not reported. EffectColorloop writes once per step and the device
+        fades in between, so its frame is the color of the moment. Returns
+        None if no effect is running on the device, the effect is not
+        frame-based, no frame has been sent yet, or the effect overrides
         generate_protocol_frame() directly (bypassing HSBK construction).
 
         Args:
