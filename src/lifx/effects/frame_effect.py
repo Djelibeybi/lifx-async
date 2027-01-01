@@ -485,7 +485,7 @@ class FrameEffect(LIFXEffect):
             cast("AnimatorWriter", writer).stage(frame)
             return
         stats = writer.send_frame(frame)
-        if self._shown and not stats.gated:
+        if self._levels and not stats.gated:
             now = self._started_at + ctx.elapsed_s
             self._note_sent(idx, writer, now, writer.duration_ms / 1000, now)
 
@@ -530,10 +530,11 @@ class FrameEffect(LIFXEffect):
                 if writer.shares_tile_with(other)
             ]
         for other_idx, other in reached:
+            level = self._level(other_idx, other)
+            level.sent_version = level.version
             shown = self._shown_by(other_idx, other)
             if shown is not None:
-                level = self._level(other_idx, other).at(level_at)
-                shown.send(level, duration, now)
+                shown.send(level.at(level_at), duration, now)
 
     def _writer_closed(self, writer: object) -> None:
         """React to a participant's writer leaving the run.

@@ -1422,6 +1422,50 @@ class TestColorloopLevels:
             assert writes.made[0][0] == pytest.approx(0.5, abs=1e-3)
             await conductor.stop([bulb])
 
+    @pytest.mark.parametrize("taken_over", [False, True])
+    async def test_a_change_before_the_first_write_shows_at_once(
+        self,
+        bulb,
+        taken_over: bool,
+        effect_clock: EffectClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """One short write applies it, then another carries on with the step."""
+        conductor = Conductor()
+        async with _open(bulb):
+            await bulb.set_color(HSBK(200, 1, 0.8, 3500))
+            writes = _Writes(bulb, monkeypatch)
+            # Nothing yields to the frame loop before the change is made
+            await conductor.start(EffectColorloop(period=60, change=60), [bulb])
+            await conductor.set_brightness(bulb, 0.5)
+            if taken_over:
+                await conductor.start(EffectColorloop(period=60, change=60), [bulb])
+            await writes.after(1)
+            effect_clock.advance(0.1)
+            await writes.after(2)
+
+            assert writes.made == [
+                (pytest.approx(0.4), pytest.approx(0.05)),
+                (pytest.approx(0.4), pytest.approx(9.9)),
+            ]
+            await conductor.stop([bulb])
+
+    async def test_a_starting_level_is_reached_over_the_first_step(
+        self, bulb, effect_clock: EffectClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conductor = Conductor()
+        async with _open(bulb):
+            await bulb.set_color(HSBK(200, 1, 0.8, 3500))
+            writes = _Writes(bulb, monkeypatch)
+
+            await conductor.start(
+                EffectColorloop(period=60, change=60), [bulb], brightness=0.5
+            )
+            await writes.after(1)
+
+            assert writes.made == [(pytest.approx(0.4), 10)]
+            await conductor.stop([bulb])
+
     @pytest.mark.parametrize("pulse_between", [False, True])
     async def test_a_level_the_light_never_showed_is_not_undone(
         self,

@@ -1289,6 +1289,30 @@ class TestColorloopLevelOnAComponent:
                 for end, level, ms in expected
             ]
 
+    def test_a_change_before_the_first_send_shows_at_once(self) -> None:
+        effect, writers, levels = self._set_up("uplight")
+        levels[0].change(0.5, 0.0, now=0.0)
+
+        self._play(effect, writers, levels, 0, 1)
+
+        assert self._sends(writers[0]) == [
+            (_dimmed(0.05, 0.5), 50),
+            (_dimmed(1.0, 0.5), 950),
+        ]
+
+    def test_a_change_frames_have_shown_gets_no_send_of_its_own(self) -> None:
+        """Another effect's frames carried it while they shared the tile."""
+        effect, writers, levels = self._set_up("uplight")
+        writers[0].duration_ms = 75
+        writers[0].tile_shared.return_value = True
+        levels[0].change(0.5, 0.0, now=0.0)
+        self._play(effect, writers, levels, 0, 0.5)
+        writers[0].tile_shared.return_value = False
+
+        self._play(effect, writers, levels, 0.5, 1)
+
+        assert self._sends(writers[0]) == [(_dimmed(1.0, 0.5), 500)]
+
     def test_two_components_on_one_tile_share_each_send(self) -> None:
         """One transition per tile: a fade on either shortens both."""
         effect, writers, levels = self._set_up("uplight", "downlight")

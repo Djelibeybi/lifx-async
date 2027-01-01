@@ -26,11 +26,19 @@ class Level:
 
     Attributes:
         target: The level the participant is at, or is fading to
-        version: A count that goes up with every change, so an effect that
-            writes only now and then knows to write again
+        version: A count that goes up with every change
+        sent_version: The version colors were last sent to the light at, so
+            an effect that writes only now and then knows to write again
     """
 
-    __slots__ = ("_duration", "_start", "_started_at", "target", "version")
+    __slots__ = (
+        "_duration",
+        "_start",
+        "_started_at",
+        "sent_version",
+        "target",
+        "version",
+    )
 
     def __init__(self, level: float = 1.0) -> None:
         """Start at a steady level.
@@ -40,9 +48,19 @@ class Level:
         """
         self.target = level
         self.version = 0
+        self.sent_version = 0
         self._start = level
         self._started_at = 0.0
         self._duration = 0.0
+
+    @property
+    def unsent(self) -> bool:
+        """Whether it changed since colors were last sent to the light.
+
+        A starting level is not a change, so the light reaches it with the
+        effect's own first frame or write.
+        """
+        return self.version != self.sent_version
 
     @property
     def ends_at(self) -> float:
