@@ -481,7 +481,7 @@ def _loop(**kwargs: Any) -> EffectColorloop:
     """A colour loop whose steps are 10 degrees and one second long."""
     effect = EffectColorloop(period=36, change=10, **kwargs)
     effect._initial_colors = [
-        HSBK(hue=120, saturation=1.0, brightness=0.8, kelvin=3500)
+        HSBK(hue=120, saturation=0.9, brightness=0.8, kelvin=3500)
     ]
     effect._direction = 1
     return effect
@@ -1047,7 +1047,8 @@ class _Steps:
     async def play(self, start: float, end: float) -> None:
         """Deliver a frame every 50 ms from start up to, not including, end."""
         for frame in range(round(start * 20), round(end * 20)):
-            elapsed = frame / 20
+            # A hair slow, so rounding never puts a frame just before it is due
+            elapsed = frame / 20 * (1 + 1e-9)
             level = self.level.at(elapsed)
             # As the frame loop does
             drawn = self.effect.generate_frame(_ctx(elapsed))
@@ -1211,6 +1212,43 @@ class TestColorloopLevelOnAWholeLight:
 
         assert steps.reported == (100, 0.2)
         assert steps.writes == [(100, 0.4, 0.25), (100, 0.2, 0.05)]
+
+    async def test_a_change_during_the_first_transition_keeps_its_hue_on_course(
+        self,
+    ) -> None:
+        """The light set out from its own color, not from the palette's first."""
+        red = HSBK(0, 1.0, 0.8, 3500)
+        green = HSBK(100, 1.0, 0.4, 3500)
+        effect = EffectColorloop(palette=[red, green], period=2, transition=0.25)
+        effect._initial_colors = [HSBK(40, 1.0, 0.8, 3500)]
+        steps = _Steps(effect, Level())
+        await steps.play(0, 0.1)
+
+        steps.level.change(0.5, 0.0, now=0.1)
+        await steps.play(0.1, 1)
+
+        # 64 at 0.1 seconds, then on to 100 by the original 0.25
+        assert steps.writes == [
+            (100, 0.4, 0.25),
+            (76, 0.56 / 2, 0.05),
+            (100, 0.2, 0.1),
+        ]
+
+    async def test_a_change_before_the_first_write_does_not_jump_the_color(
+        self,
+    ) -> None:
+        """A rotation too eases away from the color the light had."""
+        effect = _loop()
+        effect._initial_colors = [HSBK(120, 0.5, 0.8, 3500)]
+        steps = _Steps(effect, Level())
+        steps.level.change(0.5, 0.0, now=0.0)
+
+        await steps.play(0, 1)
+
+        colors = [call.args[0] for call in steps.light.set_color.call_args_list]
+        assert steps.writes == [(120, 0.4, 0.05), (130, 0.4, 0.95)]
+        # A twentieth of the way from 0.5 to the 0.9 the effect draws
+        assert [c.saturation for c in colors] == [pytest.approx(0.52), 0.9]
 
     async def test_a_palette_fade_is_met_part_way_between_its_colors(self) -> None:
         """The firmware is half-way from one color to the next, the short way."""
@@ -1492,6 +1530,15 @@ class TestColorloopNotesWhatShows:
 
         assert shown.at(1) == 0.5
         assert last_frame(effect, ("d073d5000001", "uplight")) is None
+
+    def test_a_participant_moved_before_its_first_write_reports_nothing(self) -> None:
+        effect, _, _ = self._set_up()
+        moved = ("d073d5000001", "downlight")
+
+        effect._rename_participant(("d073d5000001", "uplight"), moved)
+
+        assert last_frame(effect, moved) is None
+        assert effect._written == {}
 
     def test_a_writer_without_a_participant_reports_nothing(self) -> None:
         effect, slot, _ = self._set_up()

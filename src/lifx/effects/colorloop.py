@@ -67,6 +67,8 @@ class _Written:
     Attributes:
         start: The color the light showed as it was sent
         end: The color sent
+        full_start: ``start`` as it would be at a full level
+        full_end: ``end`` as it would be at a full level
         pixels: The number of pixels in the participant's frame
         sent_at: Elapsed seconds at which it was sent
         duration: Seconds the light takes to reach ``end``
@@ -74,16 +76,25 @@ class _Written:
 
     start: HSBK
     end: HSBK
+    full_start: HSBK
+    full_end: HSBK
     pixels: int
     sent_at: float = 0.0
     duration: float = 0.0
 
     def at(self, elapsed_s: float) -> HSBK:
         """The color the light shows at a moment."""
+        return _between(self.start, self.end, self._progress(elapsed_s))
+
+    def full_at(self, elapsed_s: float) -> HSBK:
+        """The color it would show at that moment at a full level."""
+        return _between(self.full_start, self.full_end, self._progress(elapsed_s))
+
+    def _progress(self, elapsed_s: float) -> float:
+        """How far through the transition the light is, from 0 to 1."""
         if elapsed_s >= self.sent_at + self.duration:
-            return self.end
-        progress = max(0.0, (elapsed_s - self.sent_at) / self.duration)
-        return _between(self.start, self.end, progress)
+            return 1.0
+        return max(0.0, (elapsed_s - self.sent_at) / self.duration)
 
 
 @dataclasses.dataclass
@@ -107,6 +118,8 @@ class _Staged:
 
 def _between(start: HSBK, end: HSBK, progress: float) -> HSBK:
     """The color the firmware shows part-way through a transition."""
+    if progress >= 1:
+        return end
     turn = (end.hue - start.hue + 180) % 360 - 180  # the short way round
     return HSBK(
         hue=(start.hue + turn * progress) % 360,
@@ -284,6 +297,8 @@ class EffectColorloop(FrameEffect):
         # What each participant's light was last sent, and what is about to be
         self._written: dict[ParticipantKey, _Written] = {}
         self._targets: dict[ParticipantKey, _Written] = {}
+        # The color at a full level each participant's step set out from
+        self._step_from: dict[ParticipantKey, HSBK] = {}
         self._staged: dict[object, _Staged] = {}
 
     @property
@@ -313,6 +328,7 @@ class EffectColorloop(FrameEffect):
         self._schedules = {}
         self._written = {}
         self._targets = {}
+        self._step_from = {}
         self._staged = {}
         try:
             await super().async_play()
@@ -402,7 +418,8 @@ class EffectColorloop(FrameEffect):
             if deadline is not None and frame_time <= deadline < ends_at - now:
                 ends_at = now + deadline
 
-        if step == schedule.step and not schedule.streamed:
+        same_step = step == schedule.step and not schedule.streamed
+        if same_step:
             color_from, color_to = schedule.color_from, schedule.color_to
         else:
             color_from = now
@@ -439,29 +456,35 @@ class EffectColorloop(FrameEffect):
                 # A shortened write never runs past the fade it was shortened for.
                 duration = min(self.transition, duration)
 
-        if for_level and (self.palette is not None or self.transition is not None):
-            # The step's color is drawn for its two ends only.
-            progress = min(1.0, (ends_at - color_from) / (color_to - color_from))
-            target = [
-                _between(start, end, progress)
-                for start, end in zip(
-                    self._draw_at(ctx, step * self._step),
-                    self._draw_at(ctx, step_ends_at),
-                )
-            ]
-        else:
-            target = self._draw_at(ctx, ends_at)
+        target = self._draw_at(ctx, step_ends_at if for_level else ends_at)
+        written_key = self._frame_key(idx, writer)
+        start, full_start = self._color_shown(
+            idx, writer, ctx, self._draw_at(ctx, step * self._step)[0]
+        )
+        step_from = full_start
+        if written_key is not None:
+            if same_step:
+                step_from = self._step_from.get(written_key, full_start)
+            self._step_from[written_key] = step_from
+        if for_level:
+            # Part of the way from the color the light had as the step began,
+            # which on the first step is its own, not one the effect drew.
+            progress = (ends_at - color_from) / max(color_to - color_from, 1e-9)
+            color = _between(step_from, target[0], progress)
+            color = color.with_hue(round(color.hue) % 360)
+            target = [color] * len(target)
         scale = level.at(self._started_at + ends_at)
         shown = self._shown_by(idx, writer)
         end = scale_colors(target[:1], scale)[0]
         written = _Written(
-            start=self._color_shown(idx, writer, ctx, end),
+            start=start,
             end=end,
+            full_start=full_start,
+            full_end=target[0],
             pixels=ctx.pixel_count,
             sent_at=now,
             duration=duration,
         )
-        written_key = self._frame_key(idx, writer)
         if written_key is not None:
             self._targets[written_key] = written
 
@@ -525,7 +548,7 @@ class EffectColorloop(FrameEffect):
 
     def _color_shown(
         self, idx: int, writer: object, ctx: FrameContext, unknown: HSBK
-    ) -> HSBK:
+    ) -> tuple[HSBK, HSBK]:
         """The color a participant's light shows at the moment of a frame.
 
         Args:
@@ -533,19 +556,23 @@ class EffectColorloop(FrameEffect):
             writer: The writer
             ctx: The participant's frame context
             unknown: The color to assume for a light that was not read
+
+        Returns:
+            The color, and what it would be at a full level
         """
         key = self._frame_key(idx, writer)
         written = self._written.get(key) if key is not None else None
         if written is not None:
-            return written.at(ctx.elapsed_s)
-        if ctx.device_index >= len(self._initial_colors):
-            return unknown
+            return written.at(ctx.elapsed_s), written.full_at(ctx.elapsed_s)
         # Nothing is written yet: the light still has the color setup read.
-        color = self._initial_colors[ctx.device_index]
+        color = unknown
+        if ctx.device_index < len(self._initial_colors):
+            color = self._initial_colors[ctx.device_index]
         shown = self._shown_by(idx, writer)
         if shown is None:
-            return color
-        return scale_colors([color], shown.at(self._started_at + ctx.elapsed_s))[0]
+            return color, color
+        level = shown.at(self._started_at + ctx.elapsed_s)
+        return scale_colors([color], level)[0], color
 
     def _report_written(self, idx: int, writer: object, elapsed_s: float) -> None:
         """Keep the color the light has faded to as its last frame.
@@ -571,7 +598,13 @@ class EffectColorloop(FrameEffect):
         frame = self._last_frames.get(key) if key is not None else None
         if key is not None and frame:
             color = scale_colors(frame[:1], self._last_frame_levels[key])[0]
-            self._written[key] = _Written(start=color, end=color, pixels=len(frame))
+            self._written[key] = _Written(
+                start=color,
+                end=color,
+                full_start=frame[0],
+                full_end=frame[0],
+                pixels=len(frame),
+            )
 
     def _note_staged_was_sent(self, idx: int, writer: AnimatorWriter) -> None:
         """Note a staged frame as sent, if another effect's frame carried it."""

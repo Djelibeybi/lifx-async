@@ -1657,7 +1657,10 @@ class TestColorloopLevels:
                     await asyncio.sleep(0.01)
                 raise AssertionError(f"the downlight never showed {level}")
 
+            # Past the first step, which fades up from the light's own color
             await sent_frames.next(ceiling_device, "downlight")
+            effect_clock.advance(10)
+            await asyncio.sleep(0.15)
             effect_clock.advance(2)
             await conductor.set_brightness(downlight, 0.5)
 
