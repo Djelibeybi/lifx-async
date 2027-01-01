@@ -35,7 +35,7 @@ from lifx.effects.frame_effect import (
     lend_writers,
     note_setup_levels,
 )
-from lifx.effects.level import Level, check_duration, check_level
+from lifx.effects.level import Level, ShownLevel, check_duration, check_level
 from lifx.effects.models import (
     ParticipantKey,
     PreState,
@@ -451,6 +451,10 @@ class Conductor(OverlapRules):
                 prestates.update(zip((key for key, _ in to_capture), captured))
             inherit_components(prestates, components)
             levels = {key: _level_for(key, asked, inherited) for key in prestates}
+            shown = {
+                key: inherited[key].shown if key in inherited else ShownLevel()
+                for key in prestates
+            }
 
             # Set up animators for frame-based effects
             if isinstance(effect, FrameEffect):
@@ -464,12 +468,12 @@ class Conductor(OverlapRules):
                 await self._power_on_components(effect, filtered_participants)
                 animators = await self._create_animators(effect, filtered_participants)
                 lend_writers(effect, animators)
-                lend_levels(effect, levels)
+                lend_levels(effect, levels, shown)
                 note_setup_levels(
                     effect,
                     [
-                        inherited[key].shown_at if key in inherited else 1.0
-                        for key in (participant_key(*member) for member in members)
+                        shown[participant_key(*member)].at(time.monotonic())
+                        for member in members
                     ],
                 )
                 try:
@@ -491,6 +495,7 @@ class Conductor(OverlapRules):
                     task=task,
                     level=levels[key],
                     restore_brightness=_owed(key, inherited),
+                    shown=shown[key],
                 )
 
     async def stop(self, lights: Sequence[Participant]) -> None:
@@ -663,13 +668,17 @@ class Conductor(OverlapRules):
             prestates.update(zip([key_of(p) for p in to_capture], captured))
             inherit_components(prestates, components)
             levels = {key: _level_for(key, asked, inherited) for key in prestates}
+            shown = {
+                key: inherited[key].shown if key in inherited else ShownLevel()
+                for key in prestates
+            }
 
             # Create animators for frame-based effects
             if isinstance(effect, FrameEffect):
                 await self._power_on_components(effect, new_participants)
                 new_animators = await self._create_animators(effect, new_participants)
                 add_writers(effect, new_animators)
-                lend_levels(effect, levels)
+                lend_levels(effect, levels, shown)
 
             # Add to participants, a whole-light Mirror once for each ring
             effect.participants.extend(drawn_lights(effect, new_participants))
@@ -683,6 +692,7 @@ class Conductor(OverlapRules):
                     task=task,
                     level=levels[key],
                     restore_brightness=_owed(key, inherited),
+                    shown=shown[key],
                 )
 
             _LOGGER.debug(

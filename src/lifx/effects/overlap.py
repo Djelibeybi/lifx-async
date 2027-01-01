@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 import weakref
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -35,7 +34,7 @@ from lifx.effects.frame_effect import (
     rename_participant,
     replace_writer,
 )
-from lifx.effects.level import Level
+from lifx.effects.level import Level, ShownLevel
 from lifx.effects.models import (
     ParticipantKey,
     PreState,
@@ -69,13 +68,14 @@ class Inherited:
         prestate: The original prior state, from before any effect
         level: The participant's level, with any fade it is part-way through
         restore_brightness: The level last set, which the restore owes
-        shown_at: The level the light's colors were last drawn at
+        shown: The level the light itself shows, which the old run keeps up
+            to date until the participant leaves it
     """
 
     prestate: PreState
     level: Level
     restore_brightness: float | None
-    shown_at: float
+    shown: ShownLevel
 
     @classmethod
     def from_run(cls, running: RunningEffect) -> Inherited:
@@ -84,7 +84,7 @@ class Inherited:
             prestate=running.prestate,
             level=running.level.copy(),
             restore_brightness=running.restore_brightness,
-            shown_at=running.level.at(time.monotonic()),
+            shown=running.shown,
         )
 
 
@@ -329,7 +329,10 @@ class OverlapRules:
             return None
         if await self._move_whole_light(light, component) is None:
             await self._remove([(light, None)], restore_state=False)
-        return Inherited.from_run(running)
+        share = Inherited.from_run(running)
+        # The whole light's run may carry on, on the other light component.
+        share.shown = share.shown.copy()
+        return share
 
     @classmethod
     @asynccontextmanager

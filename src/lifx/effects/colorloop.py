@@ -22,7 +22,6 @@ from lifx.effects.const import MIN_VISIBLE_BRIGHTNESS
 from lifx.effects.frame_effect import (
     FrameContext,
     FrameEffect,
-    writer_participant,
 )
 from lifx.effects.level import Level, scale_colors, scale_frame
 from lifx.effects.models import participant_key
@@ -238,8 +237,6 @@ class EffectColorloop(FrameEffect):
         self._direction: int = 1
         self._schedules: dict[object, _Schedule] = {}
         self._writes: dict[object, asyncio.Task[None]] = {}
-        # Stands in for the level of a participant that has none
-        self._full_level = Level()
 
     @property
     def name(self) -> str:
@@ -307,6 +304,11 @@ class EffectColorloop(FrameEffect):
                 writer.streaming = False
                 schedule.streamed = True
                 writer.stage(frame)
+                sent_at = self._started_at + ctx.elapsed_s
+                shown = self._shown_by(idx, writer)
+                if shown is not None:
+                    level = self._level(idx, writer).at(sent_at)
+                    shown.send(level, writer.duration_ms / 1000, sent_at)
                 return
             if writer.hold_remaining > 0 and not _on_thread(self.participants[idx]):
                 # Frames show the other light component's fade exactly.
@@ -360,9 +362,16 @@ class EffectColorloop(FrameEffect):
             for level in levels
             if (fade_ends_at := level.ends_at - self._started_at) > now
         ]
-        for_level = bool(fades) or (changed and not schedule.streamed)
+        # One changed at once shows within a frame, whatever else is fading.
+        at_once = not schedule.streamed and any(
+            level.version != schedule.levels.get(level, 0)
+            and level.ends_at - self._started_at <= now
+            for level in levels
+        )
+        for_level = bool(fades) or at_once
         if for_level:
-            ends_at = min(ends_at, max(min(fades, default=now), now + frame_time))
+            level_due_at = now if at_once else min(fades)
+            ends_at = min(ends_at, max(level_due_at, now + frame_time))
             if self.transition is not None and color_to > now:
                 ends_at = min(ends_at, max(color_to, now + frame_time))
 
@@ -408,9 +417,18 @@ class EffectColorloop(FrameEffect):
             )
             if stats.gated:
                 return  # Still due: the next frame tries again
+            self._note_sent(
+                idx,
+                writer,
+                self._started_at + now,
+                duration,
+                self._started_at + ends_at,
+            )
         else:
             color = target[0] if scale == 1.0 else scale_colors(target[:1], scale)[0]
-            self._write_color(writer, self.participants[idx], color, duration)
+            self._write_color(
+                writer, self.participants[idx], color, duration, scale, now
+            )
 
         schedule.next_at = ends_at
         if (
@@ -433,15 +451,6 @@ class EffectColorloop(FrameEffect):
         """Draw a participant's colors for another moment."""
         return self.generate_frame(dataclasses.replace(ctx, elapsed_s=elapsed_s))
 
-    def _level(self, idx: int, writer: object) -> Level:
-        """The level of the participant a writer draws, full if it has none."""
-        if idx < len(self.participants):
-            light = self.participants[idx]
-            level = self._levels.get(participant_key(light, writer_participant(writer)))
-            if level is not None:
-                return level
-        return self._full_level
-
     def _levels_sent_with(self, writer: AnimatorWriter) -> list[Level]:
         """The level of every participant of this effect on a writer's tile."""
         return [
@@ -461,7 +470,13 @@ class EffectColorloop(FrameEffect):
             write.cancel()
 
     def _write_color(
-        self, key: object, light: Light, color: HSBK, duration: float
+        self,
+        key: object,
+        light: Light,
+        color: HSBK,
+        duration: float,
+        level: float,
+        elapsed_s: float,
     ) -> None:
         """Start a light's colour write, replacing one still in flight.
 
@@ -470,14 +485,29 @@ class EffectColorloop(FrameEffect):
             light: The light to write
             color: The colour the step ends on
             duration: Transition time in seconds
+            level: The level the colour was scaled by
+            elapsed_s: Elapsed seconds at which the write is made
         """
         previous = self._writes.pop(key, None)
         if previous is not None:
             previous.cancel()
-        self._writes[key] = asyncio.create_task(self._set_color(light, color, duration))
+        self._writes[key] = asyncio.create_task(
+            self._set_color(light, color, duration, level, elapsed_s)
+        )
 
-    async def _set_color(self, light: Light, color: HSBK, duration: float) -> None:
+    async def _set_color(
+        self,
+        light: Light,
+        color: HSBK,
+        duration: float,
+        level: float,
+        elapsed_s: float,
+    ) -> None:
         """Write one step's colour, logging a failure; the next step retries."""
+        # Noted here, so a write cancelled before it was sent is not.
+        shown = self._shown.get(participant_key(light))
+        if shown is not None:
+            shown.send(level, duration, self._started_at + elapsed_s)
         try:
             await light.set_color(light._clamp_color(color), duration=duration)
         except Exception as error:

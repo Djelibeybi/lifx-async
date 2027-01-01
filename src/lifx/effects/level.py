@@ -83,6 +83,52 @@ class Level:
         return copy.copy(self)
 
 
+class ShownLevel:
+    """The level a light itself shows, which trails its ``Level``.
+
+    A level reaches the light with the next frame or write, and then only as
+    fast as that one's transition. An effect that takes a light over reads
+    colors dimmed by this level, not by the one its participant is at.
+    """
+
+    __slots__ = ("_duration", "_from", "_sent_at", "_to")
+
+    def __init__(self, level: float = 1.0) -> None:
+        """Start with a light that shows a steady level."""
+        self._from = level
+        self._to = level
+        self._sent_at = 0.0
+        self._duration = 0.0
+
+    def at(self, now: float) -> float:
+        """The level shown at a moment, part-way through a transition or not.
+
+        Args:
+            now: The moment, on ``time.monotonic()``
+        """
+        if now >= self._sent_at + self._duration:
+            return self._to
+        progress = max(0.0, (now - self._sent_at) / self._duration)
+        return self._from + (self._to - self._from) * progress
+
+    def send(self, level: float, duration: float, now: float) -> None:
+        """Note colors sent to the light.
+
+        Args:
+            level: The level the colors were scaled by
+            duration: Seconds the light takes to reach them
+            now: The moment they were sent, on ``time.monotonic()``
+        """
+        self._from = self.at(now)
+        self._to = level
+        self._sent_at = now
+        self._duration = duration
+
+    def copy(self) -> ShownLevel:
+        """An independent record of what the light shows."""
+        return copy.copy(self)
+
+
 def check_level(level: float) -> None:
     """Refuse a level that is not more than 0 and at most 1.
 

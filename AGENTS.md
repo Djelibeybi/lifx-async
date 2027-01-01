@@ -272,7 +272,7 @@ gh workflow run docs.yml
    - `base.py`: Base effect class with frame generation interface
    - `registry.py`: Effect registry for discovering available effects by name
    - `state_manager.py`: Effect state management for running effects on devices
-   - `level.py`: `Level`, a participant's brightness level and its fade. The frame loop scales every frame by it after clamping; `EffectColorloop` scales each step write by the level due when the write ends. `prestate_at()` in `state_manager.py` scales what is restored
+   - `level.py`: `Level`, a participant's brightness level and its fade. The frame loop scales every frame by it after clamping; `EffectColorloop` scales each step write by the level due when the write ends. `ShownLevel` is the level the light itself shows, which trails `Level` until the next frame or write lands. `prestate_at()` in `state_manager.py` scales what is restored
    - `models.py`: Shared effect models and configuration types
    - Effects generate HSBK frames consumed by the Animation Layer
 

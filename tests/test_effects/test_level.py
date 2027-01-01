@@ -7,7 +7,13 @@ import math
 import pytest
 
 from lifx.color import HSBK
-from lifx.effects.level import Level, check_duration, check_level, scale_frame
+from lifx.effects.level import (
+    Level,
+    ShownLevel,
+    check_duration,
+    check_level,
+    scale_frame,
+)
 
 
 class TestLevel:
@@ -89,3 +95,40 @@ def test_scaled_colors_keep_hue_saturation_and_kelvin() -> None:
     assert scale_frame([HSBK(120, 0.5, 0.8, 2700).as_tuple()], 0.5)[0] == (
         from_frame.as_tuple()
     )
+
+
+class TestShownLevel:
+    """What the light shows trails its level by the transition it was sent."""
+
+    def test_a_light_shows_full_until_something_is_sent(self) -> None:
+        assert ShownLevel().at(10.0) == 1.0
+
+    def test_a_transition_is_followed_in_a_straight_line(self) -> None:
+        shown = ShownLevel()
+
+        shown.send(0.5, 4.0, now=10.0)
+
+        assert [shown.at(now) for now in (10.0, 11.0, 12.0, 14.0, 20.0)] == [
+            1.0,
+            0.875,
+            0.75,
+            0.5,
+            0.5,
+        ]
+
+    def test_a_send_part_way_through_starts_from_what_shows(self) -> None:
+        shown = ShownLevel()
+        shown.send(0.5, 4.0, now=10.0)
+
+        shown.send(0.25, 2.0, now=12.0)
+
+        assert shown.at(12.0) == 0.75
+        assert shown.at(13.0) == 0.5
+
+    def test_a_copy_goes_its_own_way(self) -> None:
+        shown = ShownLevel(0.5)
+        other = shown.copy()
+
+        shown.send(0.25, 0.0, now=1.0)
+
+        assert other.at(1.0) == 0.5

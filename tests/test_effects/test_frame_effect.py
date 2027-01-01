@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,7 +17,7 @@ from lifx.effects.frame_effect import (
     last_frame,
     lend_levels,
 )
-from lifx.effects.level import Level
+from lifx.effects.level import Level, ShownLevel
 
 
 class ConcreteFrameEffect(FrameEffect):
@@ -509,6 +510,16 @@ class TestLevels:
 
         assert await effect._startup_color(_participant("a")) is color
 
+    async def test_a_startup_color_is_scaled_with_nothing_shown_tracked(self) -> None:
+        effect = ConcreteFrameEffect(fps=100.0)
+        color = HSBK(hue=10, saturation=1, brightness=0.8, kelvin=3500)
+        effect.from_poweroff_hsbk = AsyncMock(return_value=color)
+        lend_levels(effect, {"a": Level(0.5)})
+
+        scaled = await effect._startup_color(_participant("a"))
+
+        assert scaled.brightness == pytest.approx(0.4)
+
     async def test_the_last_frame_is_the_scaled_one(self) -> None:
         effect = ConcreteFrameEffect(fps=100.0)
         effect._animators = [_canvas(2)]
@@ -534,8 +545,10 @@ class TestLevels:
         light.set_color = AsyncMock()
         light.set_power = AsyncMock()
         light._clamp_color.side_effect = lambda color: color
-        lend_levels(effect, {"a": Level(0.5)})
+        shown = ShownLevel()
+        lend_levels(effect, {"a": Level(0.5)}, {"a": shown})
 
         await effect.async_perform([light])
 
         assert light.set_color.call_args.args[0].brightness == pytest.approx(0.4)
+        assert shown.at(time.monotonic()) == 0.5

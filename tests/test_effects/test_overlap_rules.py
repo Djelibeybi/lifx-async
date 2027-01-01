@@ -27,7 +27,7 @@ from lifx.effects import EffectColorloop, EffectPulse
 from lifx.effects.base import LIFXEffect
 from lifx.effects.conductor import Conductor
 from lifx.effects.frame_effect import FrameContext, FrameEffect
-from lifx.effects.models import ParticipantKey, PreState
+from lifx.effects.models import ParticipantKey, PreState, participant_key
 from lifx.effects.overlap import inherit_components
 from lifx.exceptions import LifxTimeoutError
 from lifx.products import get_product
@@ -1381,6 +1381,13 @@ class TestLevelsOnComponents:
             effect_clock.advance(2)
             _shown(await sent_frames.next(light, second.name), 0.2)
             _shown(await sent_frames.next(light, first.name), 0.9)
+            # Each keeps its own record of what it shows
+            effect_clock.advance(1)
+            runs = conductor._running
+            assert [
+                runs[participant_key(light, part.name)].shown.at(effect_clock.now)
+                for part in (first, second)
+            ] == [0.9, 0.2]
 
     async def test_components_restore_at_their_own_levels(self, ceiling_device) -> None:
         """Stored colors follow, so turning one back on shows the same."""

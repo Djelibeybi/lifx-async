@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from lifx.animation.animator import AnimatorStats, AnimatorWriter
 from lifx.color import HSBK
 from lifx.devices.light import Light
 from lifx.devices.matrix import MatrixLight
@@ -802,6 +803,17 @@ class _Ramp(FrameEffect):
         return [HSBK(30, 1, b, 3500) for b in _ramp(ctx.pixel_count)]
 
 
+class _Flat(_Ramp):
+    """Draws every pixel at one brightness."""
+
+    def __init__(self, brightness: float) -> None:
+        super().__init__()
+        self._brightness = brightness
+
+    def generate_frame(self, ctx: FrameContext) -> list[HSBK]:
+        return [HSBK(30, 1, self._brightness, 3500)] * ctx.pixel_count
+
+
 class _ColorOnly(_Ramp):
     """A ramp only color lights can run."""
 
@@ -892,6 +904,16 @@ async def _shows(sent: SentFrames, participant: Participant, level: float) -> No
     for component in _writers(participant):
         frame = await sent.next(light, component)
         assert frame == _at(level, len(frame))
+
+
+async def _reads(light: Light, brightness: float) -> None:
+    """Wait until a light reports a brightness."""
+    for _ in range(200):
+        color, _, _ = await light.get_color()
+        if color.brightness == pytest.approx(brightness, abs=1e-4):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{light.serial} never showed {brightness}")
 
 
 def _values(colors: list[HSBK]) -> list[float]:
@@ -1389,14 +1411,8 @@ class TestColorloopLevels:
             await conductor.start(_Ramp(), [bulb])
             await conductor.set_brightness(bulb, 0.5)
 
-            async def dimmed() -> bool:
-                color, _, _ = await bulb.get_color()
-                return color.brightness == pytest.approx(0.5, abs=1e-4)
-
-            for _ in range(200):
-                if await dimmed():
-                    break
-                await asyncio.sleep(0.01)
+            await _reads(bulb, 0.5)
+            effect_clock.advance(1)
             writes = _Writes(bulb, monkeypatch)
 
             await conductor.start(EffectColorloop(period=60, change=60), [bulb])
@@ -1404,6 +1420,62 @@ class TestColorloopLevels:
 
             # The ramp drew full brightness, shown at a level of 0.5
             assert writes.made[0][0] == pytest.approx(0.5, abs=1e-3)
+            await conductor.stop([bulb])
+
+    @pytest.mark.parametrize("pulse_between", [False, True])
+    async def test_a_level_the_light_never_showed_is_not_undone(
+        self,
+        bulb,
+        pulse_between: bool,
+        effect_clock: EffectClock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A change made between frames has not reached the light yet."""
+        conductor = Conductor()
+        async with _open(bulb):
+            await bulb.set_color(HSBK(200, 1, 0.1, 3500))
+            await conductor.start(_Flat(0.6), [bulb])
+            await _reads(bulb, 0.6)
+            effect_clock.advance(1)
+            # Hold the old effect between frames
+            monkeypatch.setattr(
+                AnimatorWriter,
+                "send_frame",
+                lambda *_args, **_kwargs: AnimatorStats(0, 0.0, gated=True),
+            )
+            await conductor.set_brightness(bulb, 0.5)
+            await asyncio.sleep(0.1)
+            if pulse_between:
+                await conductor.start(
+                    EffectPulse(period=60, color=HSBK(0, 0, 0.6, 3500)), [bulb]
+                )
+            writes = _Writes(bulb, monkeypatch)
+
+            await conductor.start(EffectColorloop(period=60, change=60), [bulb])
+            await writes.after(1)
+
+            # The light still showed the drawn 0.6, so it is dimmed just once
+            assert writes.made[0][0] == pytest.approx(0.3, abs=1e-3)
+            await conductor.stop([bulb])
+
+    async def test_a_colorloop_taken_over_before_its_write_is_read_as_it_shows(
+        self, bulb, effect_clock: EffectClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Colorloop's level reaches the light with its next write, not before."""
+        conductor = Conductor()
+        async with _open(bulb):
+            await bulb.set_color(HSBK(200, 1, 0.6, 3500))
+            writes = _Writes(bulb, monkeypatch)
+            await conductor.start(EffectColorloop(period=60, change=60), [bulb])
+            await writes.after(1)
+            effect_clock.advance(2)
+
+            # Nothing yields to the frame loop between these two
+            await conductor.set_brightness(bulb, 0.5)
+            await conductor.start(EffectColorloop(period=60, change=60), [bulb])
+            await writes.after(2)
+
+            assert writes.made[1][0] == pytest.approx(0.3, abs=1e-3)
             await conductor.stop([bulb])
 
     async def test_a_component_follows_its_level_between_steps(

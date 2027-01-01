@@ -259,6 +259,7 @@ class RunningEffect:
     prestate: PreState    # Captured state
     task: asyncio.Task[None]  # The run's background task
     level: Level          # Brightness level, and any fade it is part-way through
+    shown: ShownLevel     # The level the light itself shows
     restore_brightness: float | None  # Last level set_brightness() set, if any
 ```
 
@@ -568,6 +569,8 @@ A participant's `Level` is what counts as full brightness for it. The Conductor 
 - **EffectColorloop schedules writes.** It writes once per step, so each write is scaled by the level due when it ends. A light runs one transition at a time, so a change or the end of a fade part-way through a step gets a shorter write, followed by one that finishes the step. Writers that share a tile share those writes.
 
 When a run is replaced, `Inherited` carries the prior state, a copy of the level with its fade, and the brightness the restore owes. A whole-light effect that moves onto one light component takes its level along. A whole light that takes over component effects has no single level to inherit, so it starts at 1.0, and each component's part of the merged prior state is scaled by what that component was owed.
+
+A level only reaches the light with the next frame or write, over that one's transition. `ShownLevel` tracks what the light shows meanwhile, so a color loop that reads its starting colors from a light it has just taken over can work out their full brightness, even if the level changed after the last frame was sent.
 
 ### Prestate Inheritance
 

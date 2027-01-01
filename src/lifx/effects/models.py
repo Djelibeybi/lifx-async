@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from lifx.color import HSBK
 from lifx.devices.component.participant import ComponentName
-from lifx.effects.level import Level
+from lifx.effects.level import Level, ShownLevel
 
 if TYPE_CHECKING:
     from lifx.devices.light import Light
@@ -102,6 +102,8 @@ class RunningEffect:
         restore_brightness: The level last set during the run, which the
             restore brings the original colors back at, or None if none was
             set and they come back as they were
+        shown: The level the light itself shows, kept up to date by an effect
+            that draws frames and left alone by one that does not
 
     Example:
         ```python
@@ -116,6 +118,7 @@ class RunningEffect:
     task: asyncio.Task[None]
     level: Level = field(default_factory=Level)
     restore_brightness: float | None = None
+    shown: ShownLevel = field(default_factory=ShownLevel)
 
     def __repr__(self) -> str:
         """String representation of RunningEffect."""

@@ -22,7 +22,7 @@ from lifx.effects.frame_effect import (
     note_setup_levels,
     replace_writer,
 )
-from lifx.effects.level import Level, scale_frame
+from lifx.effects.level import Level, ShownLevel, scale_frame
 from lifx.exceptions import LifxTimeoutError
 from lifx.protocol.protocol_types import LightHsbk
 from tests.conftest import HANG_GUARD_TIMEOUT
@@ -1310,6 +1310,37 @@ class TestColorloopLevelOnAComponent:
             (_hue_at(1.0), 250),
         ]
 
+    def test_an_instant_change_does_not_wait_for_the_other_components_fade(
+        self,
+    ) -> None:
+        """It gets a write of one frame, then the other fade carries on."""
+        effect, writers, levels = self._set_up("uplight", "downlight")
+        levels[0].change(0.5, 1.75, now=0.0)
+        self._play(effect, writers, levels, 0, 0.5)
+        for writer in writers:
+            writer.stage.reset_mock()
+
+        levels[1].change(0.5, 0.0, now=0.5)
+        self._play(effect, writers, levels, 0.5, 2)
+
+        assert self._sends(writers[1])[1:] == [
+            (_dimmed(0.55, 0.5), 50),
+            (_dimmed(1.0, 0.5), 450),
+            (_dimmed(1.75, 0.5), 750),
+            (_dimmed(2.0, 0.5), 250),
+        ]
+        staged = [
+            (c.args[0][0], c.kwargs["duration_ms"])
+            for c in writers[0].stage.call_args_list
+            if c.kwargs.get("settled")
+        ]
+        assert staged == [
+            (_dimmed(0.55, steps_level(0.55 / 1.75)), 50),
+            (_dimmed(1.0, steps_level(1.0 / 1.75)), 450),
+            (_dimmed(1.75, 0.5), 750),
+            (_dimmed(2.0, 0.5), 250),
+        ]
+
     def test_a_gated_change_is_tried_again(self) -> None:
         effect, writers, levels = self._set_up("uplight")
         self._play(effect, writers, levels, 0, 0.25)
@@ -1342,6 +1373,48 @@ class TestColorloopLevelOnAComponent:
 
         settled = scale_frame([_hue_at(1.0)], 0.5)[0]
         assert self._sends(writers[0])[1:] == [(settled, 50), (settled, 450)]
+
+
+class TestColorloopNotesWhatShows:
+    """A takeover reads colors at the level each tile was last sent at."""
+
+    def _set_up(self, **writer: Any) -> tuple[EffectColorloop, Any, ShownLevel]:
+        effect = _loop()
+        light = _light()
+        slot = _slot_writer(**writer)
+        slot.component = "uplight"
+        slot.whole_light = False
+        slot.duration_ms = 100
+        slot.shares_tile_with.side_effect = lambda _other: True
+        effect.participants = [light]
+        effect._animators = [slot]
+        key = (light.serial, "uplight")
+        shown = ShownLevel()
+        lend_levels(effect, {key: Level(0.5)}, {key: shown})
+        return effect, slot, shown
+
+    def test_a_write_shows_over_its_transition(self) -> None:
+        effect, slot, shown = self._set_up()
+
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
+
+        assert [shown.at(now) for now in (0, 0.5, 1)] == [1.0, 0.75, 0.5]
+
+    def test_a_gated_write_shows_nothing(self) -> None:
+        effect, slot, shown = self._set_up(gated=True)
+
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
+
+        assert shown.at(10) == 1.0
+
+    @pytest.mark.parametrize("writer", [{"shared": True}, {"fade": 2.0}])
+    def test_frames_show_over_a_frames_transition(self, writer: Any) -> None:
+        """Another effect's frames carry the slot, or colorloop's own do."""
+        effect, slot, shown = self._set_up(**writer)
+
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
+
+        assert [shown.at(now) for now in (0, 0.05, 0.1)] == [1.0, 0.75, 0.5]
 
 
 class TestColorloopKeepsTheBrightnessItFound:

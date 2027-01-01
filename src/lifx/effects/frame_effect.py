@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 from lifx.animation.animator import AnimatorWriter
 from lifx.color import HSBK
 from lifx.effects.base import LIFXEffect
-from lifx.effects.level import Level, scale_colors, scale_frame
+from lifx.effects.level import Level, ShownLevel, scale_colors, scale_frame
 from lifx.effects.models import ParticipantKey, participant_key
 
 if TYPE_CHECKING:
@@ -201,10 +201,14 @@ class FrameEffect(LIFXEffect):
         # Each participant's level, shared with its Conductor; one that has
         # none draws at full
         self._levels: dict[ParticipantKey, Level] = {}
+        # The level each participant's light shows, shared in the same way
+        self._shown: dict[ParticipantKey, ShownLevel] = {}
+        # Stands in for the level of a participant that has none
+        self._full_level = Level()
         # When the frame loop started, on the clock levels fade by
         self._started_at = 0.0
-        # The level each light async_setup() is given was last drawn at, in
-        # the same order, so a color read from it can be told from full
+        # The level each light async_setup() is given shows as setup starts,
+        # in the same order, so a color read from it can be told from full
         self._setup_levels: list[float] = []
         # Cache for HSBK frame from default generate_protocol_frame()
         # Allows _last_frames tracking without coupling to the loop
@@ -316,14 +320,23 @@ class FrameEffect(LIFXEffect):
         level = self._levels.pop(cast("ParticipantKey", old), None)
         if level is not None:
             self._levels[cast("ParticipantKey", new)] = level
+        shown = self._shown.pop(cast("ParticipantKey", old), None)
+        if shown is not None:
+            self._shown[cast("ParticipantKey", new)] = shown
 
     async def _startup_color(self, light: Light) -> HSBK:
         """The startup color, scaled by the light's level as its frames are."""
         color = await super()._startup_color(light)
-        level = self._levels.get(participant_key(light))
+        key = participant_key(light)
+        level = self._levels.get(key)
         if level is None:
             return color
-        return scale_colors([color], level.at(time.monotonic()))[0]
+        now = time.monotonic()
+        scale = level.at(now)
+        shown = self._shown.get(key)
+        if shown is not None:
+            shown.send(scale, 0.0, now)
+        return scale_colors([color], scale)[0]
 
     async def async_setup(self, _participants: list[Light]) -> None:
         """Optional setup hook called before the frame loop starts.
@@ -470,8 +483,57 @@ class FrameEffect(LIFXEffect):
         """
         if staged:
             cast("AnimatorWriter", writer).stage(frame)
-        else:
-            writer.send_frame(frame)
+            return
+        stats = writer.send_frame(frame)
+        if self._shown and not stats.gated:
+            now = self._started_at + ctx.elapsed_s
+            self._note_sent(idx, writer, now, writer.duration_ms / 1000, now)
+
+    def _level(self, idx: int, writer: object) -> Level:
+        """The level of the participant a writer draws, full if it has none."""
+        if idx < len(self.participants):
+            level = self._levels.get(self._drawn_key(idx, writer))
+            if level is not None:
+                return level
+        return self._full_level
+
+    def _drawn_key(self, idx: int, writer: object) -> ParticipantKey:
+        """The key of the participant a writer draws."""
+        return participant_key(self.participants[idx], writer_participant(writer))
+
+    def _shown_by(self, idx: int, writer: object) -> ShownLevel | None:
+        """The level the light a writer draws on shows, if it is tracked."""
+        if idx < len(self.participants):
+            return self._shown.get(self._drawn_key(idx, writer))
+        return None
+
+    def _note_sent(
+        self, idx: int, writer: Any, now: float, duration: float, level_at: float
+    ) -> None:
+        """Note the level a sent frame leaves each light it reached showing.
+
+        A light component's writer sends its tile, and with it the frame of
+        every other participant of this effect on the tile.
+
+        Args:
+            idx: The writer's index among the borrowed writers
+            writer: The writer that sent the frame
+            now: The moment it was sent, on ``time.monotonic()``
+            duration: Seconds the frame's transition takes
+            level_at: The moment whose levels the frame was scaled by
+        """
+        reached = [(idx, writer)]
+        if writer.draws_slot:
+            reached = [
+                (other_idx, other)
+                for other_idx, other in enumerate(self._animators)
+                if writer.shares_tile_with(other)
+            ]
+        for other_idx, other in reached:
+            shown = self._shown_by(other_idx, other)
+            if shown is not None:
+                level = self._level(other_idx, other).at(level_at)
+                shown.send(level, duration, now)
 
     def _writer_closed(self, writer: object) -> None:
         """React to a participant's writer leaving the run.
@@ -518,9 +580,21 @@ def add_writers(effect: FrameEffect, writers: list[AnimatorWriter]) -> None:
     effect._animators.extend(writers)
 
 
-def lend_levels(effect: FrameEffect, levels: Mapping[ParticipantKey, Level]) -> None:
-    """Give a frame effect the level of each participant about to join it."""
+def lend_levels(
+    effect: FrameEffect,
+    levels: Mapping[ParticipantKey, Level],
+    shown: Mapping[ParticipantKey, ShownLevel] | None = None,
+) -> None:
+    """Give a frame effect the level of each participant about to join it.
+
+    Args:
+        effect: The frame effect
+        levels: Each participant's level
+        shown: The level each participant's light shows, for the effect to
+            keep up to date, or None to leave that untracked
+    """
     effect._levels.update(levels)
+    effect._shown.update(shown or {})
 
 
 def note_setup_levels(effect: FrameEffect, levels: list[float]) -> None:
@@ -531,6 +605,7 @@ def note_setup_levels(effect: FrameEffect, levels: list[float]) -> None:
 def drop_level(effect: FrameEffect, key: ParticipantKey) -> None:
     """Forget the level of a participant that left a frame effect."""
     effect._levels.pop(key, None)
+    effect._shown.pop(key, None)
 
 
 def drop_participant(effect: FrameEffect, idx: int) -> None:
