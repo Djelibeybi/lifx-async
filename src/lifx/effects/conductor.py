@@ -34,6 +34,7 @@ from lifx.effects.frame_effect import (
     lend_levels,
     lend_writers,
     note_setup_levels,
+    read_joining,
 )
 from lifx.effects.level import Level, ShownLevel, check_duration, check_level
 from lifx.effects.models import (
@@ -678,9 +679,18 @@ class Conductor(OverlapRules):
             # Create animators for frame-based effects
             if isinstance(effect, FrameEffect):
                 await self._power_on_components(effect, new_participants)
+                lend_levels(effect, levels, shown)
+                await read_joining(
+                    effect,
+                    [
+                        (light, name)
+                        for participant in new_participants
+                        for light, component in [resolve(participant)]
+                        for name in ring_names(participant) or (component,)
+                    ],
+                )
                 new_animators = await self._create_animators(effect, new_participants)
                 add_writers(effect, new_animators)
-                lend_levels(effect, levels, shown)
 
             # Add to participants, a whole-light Mirror once for each ring
             effect.participants.extend(drawn_lights(effect, new_participants))

@@ -267,6 +267,8 @@ class LIFXEffect(ABC):
             # Fetch current color from device
             current_color, _, _ = await light.get_color()
 
+            self._note_color_read(light, current_color)
+
             # Safety check: boost brightness if too low
             if current_color.brightness < min_brightness:
                 _LOGGER.debug(
@@ -304,6 +306,9 @@ class LIFXEffect(ABC):
                 }
             )
             return self._get_fallback_color(fallback_brightness)
+
+    def _note_color_read(self, _light: Light, _color: HSBK) -> None:
+        """Hook for the color a light reported, before any boost."""
 
     def _get_fallback_color(self, brightness: float = DEFAULT_BRIGHTNESS) -> HSBK:
         """Get fallback color when fetch fails.

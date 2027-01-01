@@ -34,7 +34,7 @@ def effect_clock(monkeypatch: pytest.MonkeyPatch) -> EffectClock:
     """Freeze the clock the frame loop, effect steps and level fades read."""
     clock = EffectClock()
     fake = SimpleNamespace(monotonic=lambda: clock.now)
-    for module in ("frame_effect", "conductor", "overlap"):
+    for module in ("frame_effect", "colorloop", "conductor", "overlap"):
         monkeypatch.setattr(f"lifx.effects.{module}.time", fake, raising=False)
     return clock
 

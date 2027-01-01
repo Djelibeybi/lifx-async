@@ -10,6 +10,7 @@ import dataclasses
 import logging
 import math
 import random
+import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,17 +18,20 @@ from lifx.animation.animator import AnimatorWriter
 from lifx.color import HSBK
 from lifx.const import KELVIN_NEUTRAL
 from lifx.devices.base import Connectivity
+from lifx.devices.component.effect_support import component_positions
 from lifx.effects.base import LIFXEffect
 from lifx.effects.const import MIN_VISIBLE_BRIGHTNESS
 from lifx.effects.frame_effect import (
     FrameContext,
     FrameEffect,
     keys_of,
+    writer_component,
 )
 from lifx.effects.level import Level, scale_colors, scale_frame
 from lifx.effects.models import participant_key
 
 if TYPE_CHECKING:
+    from lifx.devices.component.participant import ComponentName
     from lifx.devices.light import Light
     from lifx.effects.models import ParticipantKey
 
@@ -291,6 +295,9 @@ class EffectColorloop(FrameEffect):
 
         # Runtime state (set during async_setup)
         self._initial_colors: list[HSBK] = []
+        # The color each light showed before its first write, at a full level
+        # and however dim. Unlike _initial_colors, it is never made brighter.
+        self._origins: dict[ParticipantKey, HSBK] = {}
         self._direction: int = 1
         self._schedules: dict[object, _Schedule] = {}
         self._writes: dict[object, asyncio.Task[None]] = {}
@@ -316,7 +323,15 @@ class EffectColorloop(FrameEffect):
         Args:
             participants: List of lights participating in the effect
         """
+        self._origins = {}
         self._initial_colors = await self._get_initial_colors(participants)
+        await self._read_components(
+            [
+                (light, component)
+                for light, writer in zip(self.participants, self._animators)
+                if (component := writer_component(writer)) is not None
+            ]
+        )
         self._direction = random.choice([1, -1])
 
     async def async_play(self) -> None:
@@ -546,6 +561,67 @@ class EffectColorloop(FrameEffect):
         schedule.color_to = color_to
         schedule.resumes = for_level
 
+    def _note_origin(
+        self, light: Light, component: ComponentName | None, color: HSBK
+    ) -> None:
+        """Note the color a light shows before its first write.
+
+        Args:
+            light: The light
+            component: The light component that shows it, or None for the
+                whole light
+            color: The color, as dim as the level it is shown at makes it
+        """
+        key = participant_key(light, component)
+        # A ring of a whole-light Mirror shares the Mirror's level.
+        shown = self._shown.get(key) or self._shown.get(light.serial)
+        level = 1.0 if shown is None else shown.at(time.monotonic())
+        self._origins[key] = scale_colors([color], 1 / level)[0]
+
+    def _note_color_read(self, light: Light, color: HSBK) -> None:
+        """Start a whole light from the color it reported."""
+        self._note_origin(light, None, color)
+
+    def _note_startup_color(self, light: Light, color: HSBK) -> None:
+        """Start a light that was off from the color it powers on with."""
+        self._origins[participant_key(light)] = color
+
+    async def _read_components(
+        self, members: Sequence[tuple[Light, ComponentName]]
+    ) -> None:
+        """Read the color each light component shows, from its own cells.
+
+        The light's single color may be the other light component's.
+        """
+
+        async def read(light: Any, component: ComponentName) -> None:
+            try:
+                tile = (await light.get_all_tile_colors())[0]
+                cells = [tile[i] for i in component_positions(light, component)]
+                self._note_origin(light, component, HSBK.average(cells))
+            except Exception as e:
+                # It then starts from the color the effect draws first.
+                _LOGGER.warning(
+                    {
+                        "class": self.__class__.__name__,
+                        "method": "_read_components",
+                        "action": "request",
+                        "error": str(e),
+                        "values": {"serial": light.serial, "component": component},
+                    }
+                )
+
+        await asyncio.gather(*(read(*member) for member in members))
+
+    async def _read_joining(
+        self, members: Sequence[tuple[Light, ComponentName | None]]
+    ) -> None:
+        """Read the color each light about to join the run sets out from."""
+        await asyncio.gather(
+            self._read_components([(x, name) for x, name in members if name]),
+            *(self.fetch_light_color(x) for x, name in members if name is None),
+        )
+
     def _color_shown(
         self, idx: int, writer: object, ctx: FrameContext, unknown: HSBK
     ) -> tuple[HSBK, HSBK]:
@@ -565,9 +641,7 @@ class EffectColorloop(FrameEffect):
         if written is not None:
             return written.at(ctx.elapsed_s), written.full_at(ctx.elapsed_s)
         # Nothing is written yet: the light still has the color setup read.
-        color = unknown
-        if ctx.device_index < len(self._initial_colors):
-            color = self._initial_colors[ctx.device_index]
+        color = self._origins.get(key, unknown) if key is not None else unknown
         shown = self._shown_by(idx, writer)
         if shown is None:
             return color, color
@@ -626,12 +700,18 @@ class EffectColorloop(FrameEffect):
         written = self._written.pop(cast("ParticipantKey", old), None)
         if written is not None:
             self._written[cast("ParticipantKey", new)] = written
+        origin = self._origins.pop(cast("ParticipantKey", old), None)
+        if origin is not None:
+            # A Mirror's ring was read by itself, which is the better reading.
+            self._origins.setdefault(cast("ParticipantKey", new), origin)
 
     def _forget_participant(self, key: ParticipantKey) -> None:
         """Forget what was last written to a participant that left."""
         super()._forget_participant(key)
         for written_key in keys_of(key, self._written):
             del self._written[written_key]
+        for origin_key in keys_of(key, self._origins):
+            del self._origins[origin_key]
 
     def _draw_at(self, ctx: FrameContext, elapsed_s: float) -> list[HSBK]:
         """Draw a participant's colors for another moment."""

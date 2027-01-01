@@ -1197,7 +1197,7 @@ class TestColorloopLevelOnAWholeLight:
         red = HSBK(0, 1.0, 0.8, 3500)
         green = HSBK(100, 1.0, 0.4, 3500)
         effect = EffectColorloop(palette=[red, green], period=2, transition=0.25)
-        effect._initial_colors = [HSBK(40, 1.0, 0.8, 3500)]
+        effect._origins = {"d073d5000001": HSBK(40, 1.0, 0.8, 3500)}
         steps = _Steps(effect, Level())
         await steps.play(0, 0.15)
         # 0.1 seconds into 0.25, from the color the light had
@@ -1220,7 +1220,7 @@ class TestColorloopLevelOnAWholeLight:
         red = HSBK(0, 1.0, 0.8, 3500)
         green = HSBK(100, 1.0, 0.4, 3500)
         effect = EffectColorloop(palette=[red, green], period=2, transition=0.25)
-        effect._initial_colors = [HSBK(40, 1.0, 0.8, 3500)]
+        effect._origins = {"d073d5000001": HSBK(40, 1.0, 0.8, 3500)}
         steps = _Steps(effect, Level())
         await steps.play(0, 0.1)
 
@@ -1239,7 +1239,7 @@ class TestColorloopLevelOnAWholeLight:
     ) -> None:
         """A rotation too eases away from the color the light had."""
         effect = _loop()
-        effect._initial_colors = [HSBK(120, 0.5, 0.8, 3500)]
+        effect._origins = {"d073d5000001": HSBK(120, 0.5, 0.8, 3500)}
         steps = _Steps(effect, Level())
         steps.level.change(0.5, 0.0, now=0.0)
 
@@ -1548,6 +1548,102 @@ class TestColorloopNotesWhatShows:
 
         slot.send_frame.assert_called_once()
         assert last_frame(effect, ("d073d5000001", "uplight")) is None
+
+
+class TestColorloopStartsFromTheLightsOwnColor:
+    """The first transition sets out from what the light shows, however dim."""
+
+    @staticmethod
+    async def _set_up(
+        color: HSBK, level: float = 1.0, **kwargs: Any
+    ) -> tuple[EffectColorloop, _Steps]:
+        effect = EffectColorloop(period=36, change=10, **kwargs)
+        steps = _Steps(effect, Level(level))
+        steps.light.get_color = AsyncMock(return_value=(color, 65535, ""))
+        await effect.async_setup([steps.light])
+        effect._direction = 1
+        return effect, steps
+
+    async def test_dimming_a_dim_light_early_does_not_brighten_it(self) -> None:
+        _, steps = await self._set_up(HSBK(120, 0.9, 0.01, 3500))
+
+        await steps.play(0, 0.05)
+        assert steps.reported == (120, 0.01)
+        await steps.play(0.05, 0.1)
+        steps.level.change(0.5, 0.0, now=0.1)
+        await steps.play(0.1, 1)
+
+        # Three twentieths of the way from 0.01 to the 0.8 the effect draws
+        assert steps.writes == [
+            (130, 0.8, 1.0),
+            (122, (0.01 + 0.79 * 0.15) / 2, 0.05),
+            (130, 0.4, 0.85),
+        ]
+
+    async def test_a_light_that_was_off_starts_from_its_startup_color(self) -> None:
+        red = HSBK(0, 1.0, 0.8, 3500)
+        effect, steps = await self._set_up(HSBK(120, 0.9, 0.6, 3500), palette=[red])
+        await effect._startup_color(steps.light)
+
+        await steps.play(0, 0.05)
+
+        assert steps.reported == (0, 0.0)
+
+    async def test_a_light_that_cannot_be_read_starts_from_the_effects_color(
+        self,
+    ) -> None:
+        effect = EffectColorloop(period=36, change=10, brightness=0.6)
+        steps = _Steps(effect, Level())
+        steps.light.get_color = AsyncMock(side_effect=LifxTimeoutError("no reply"))
+        await effect.async_setup([steps.light])
+
+        await steps.play(0, 0.05)
+
+        hue = round(effect._initial_colors[0].hue) % 360
+        assert steps.reported == (hue, 0.6)
+
+    async def test_a_light_component_that_cannot_be_read_is_logged(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        effect = EffectColorloop()
+        light = _light()
+        light.get_all_tile_colors = AsyncMock(side_effect=LifxTimeoutError("no reply"))
+
+        await effect._read_joining([(light, "uplight")])
+
+        assert effect._origins == {}
+        assert "no reply" in caplog.text
+
+    async def test_a_component_is_read_at_the_level_it_shows(self) -> None:
+        effect = EffectColorloop()
+        light = _light()
+        cells = [HSBK(10, 1.0, 0.1, 3500), HSBK(200, 1.0, 0.9, 3500)]
+        light.get_all_tile_colors = AsyncMock(return_value=[cells])
+        light._component_positions.return_value = (0,)
+        key = ("d073d5000001", "front")
+        lend_levels(effect, {"d073d5000001": Level(0.5)}, {key: ShownLevel(0.5)})
+
+        await effect._read_joining([(light, "front")])
+
+        assert effect._origins[key].hue == pytest.approx(10)
+        assert effect._origins[key].brightness == pytest.approx(0.2)
+
+    @pytest.mark.parametrize("ring_read", [False, True])
+    def test_a_starting_color_moves_and_leaves_with_its_light(
+        self, ring_read: bool
+    ) -> None:
+        whole, ring = HSBK(10, 1.0, 0.1, 3500), HSBK(200, 1.0, 0.3, 3500)
+        effect = EffectColorloop()
+        key = ("d073d5000001", "front")
+        effect._origins = {"d073d5000001": whole}
+        if ring_read:
+            effect._origins[key] = ring
+
+        effect._rename_participant("d073d5000001", key)
+        assert effect._origins == {key: ring if ring_read else whole}
+
+        effect._forget_participant(key)
+        assert effect._origins == {}
 
 
 class TestColorloopKeepsTheBrightnessItFound:

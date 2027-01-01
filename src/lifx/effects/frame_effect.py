@@ -353,6 +353,7 @@ class FrameEffect(LIFXEffect):
     async def _startup_color(self, light: Light) -> HSBK:
         """The startup color, scaled by the light's level as its frames are."""
         color = await super()._startup_color(light)
+        self._note_startup_color(light, color)
         key = participant_key(light)
         level = self._levels.get(key)
         if level is None:
@@ -363,6 +364,19 @@ class FrameEffect(LIFXEffect):
         if shown is not None:
             shown.send(scale, 0.0, now)
         return scale_colors([color], scale)[0]
+
+    def _note_startup_color(self, _light: Light, _color: HSBK) -> None:
+        """Hook for the color a light powers on with, at a full level."""
+
+    async def _read_joining(
+        self, _members: Sequence[tuple[Light, ComponentName | None]]
+    ) -> None:
+        """Hook to read participants about to join the run.
+
+        Args:
+            _members: Each light, with the light component a writer draws on
+                or None for the whole light
+        """
 
     async def async_setup(self, _participants: list[Light]) -> None:
         """Optional setup hook called before the frame loop starts.
@@ -640,6 +654,13 @@ def lend_writers(effect: FrameEffect, writers: list[AnimatorWriter]) -> None:
 def add_writers(effect: FrameEffect, writers: list[AnimatorWriter]) -> None:
     """Add writers for participants joining a running frame effect."""
     effect._animators.extend(writers)
+
+
+async def read_joining(
+    effect: FrameEffect, members: Sequence[tuple[Light, ComponentName | None]]
+) -> None:
+    """Let a running frame effect read the lights about to join it."""
+    await effect._read_joining(members)
 
 
 def lend_levels(

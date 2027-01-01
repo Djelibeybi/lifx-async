@@ -1450,6 +1450,54 @@ class TestTheLastFrameIsTheOneSent:
             await self._last(conductor, parts, 0.4)
             await conductor.stop(parts)
 
+    async def _first(self, conductor: Conductor, part: Participant) -> HSBK:
+        """The first color reported for a participant."""
+        for _ in range(200):
+            frame = conductor.get_last_frame(part)
+            if frame:
+                return frame[0]
+            await asyncio.sleep(0.01)
+        raise AssertionError("nothing was ever reported")
+
+    async def test_a_colorloop_starts_from_its_light_components_own_color(
+        self, ceiling_device, effect_clock: EffectClock
+    ) -> None:
+        """Not from the whole light's, which the other one may set."""
+        conductor = Conductor()
+        async with _open(ceiling_device):
+            await ceiling_device.set_downlight_colors(HSBK(20, 1.0, 0.9, 3500))
+            await ceiling_device.set_uplight_color(HSBK(200, 1.0, 0.05, 3500))
+            await asyncio.sleep(0.3)
+            await conductor.start(
+                EffectColorloop(period=60, change=60), [ceiling_device.uplight]
+            )
+
+            first = await self._first(conductor, ceiling_device.uplight)
+
+            assert first.hue == pytest.approx(200, abs=1)
+            assert first.brightness == pytest.approx(0.05, abs=0.02)
+            await conductor.stop([ceiling_device.uplight])
+
+    async def test_a_light_joining_a_colorloop_starts_from_its_own_color(
+        self, bulb, strip, ceiling_device, effect_clock: EffectClock
+    ) -> None:
+        conductor = Conductor()
+        effect = EffectColorloop(period=60, change=60)
+        async with _open(bulb, strip, ceiling_device):
+            await bulb.set_color(HSBK(20, 1.0, 0.9, 3500))
+            await strip.set_color(HSBK(200, 1.0, 0.05, 3500))
+            await ceiling_device.set_uplight_color(HSBK(250, 1.0, 0.05, 3500))
+            await asyncio.sleep(0.3)
+            await conductor.start(effect, [bulb])
+            joining = [strip, ceiling_device.uplight]
+            await conductor.add_lights(effect, joining)
+
+            for part, hue in zip(joining, (200, 250)):
+                first = await self._first(conductor, part)
+                assert first.hue == pytest.approx(hue, abs=1)
+                assert first.brightness == pytest.approx(0.05, abs=0.02)
+            await conductor.stop([bulb, *joining])
+
     async def test_a_light_that_rejoins_reports_nothing_from_before(
         self, bulb, other_bulb
     ) -> None:
