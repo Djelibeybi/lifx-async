@@ -1032,6 +1032,11 @@ def _dimmed(elapsed: float, level: float) -> tuple[int, int, int, int]:
     return scale_frame([_hue_at(elapsed)], level)[0]
 
 
+async def _never(_color: HSBK, duration: float) -> None:
+    """A color write the light never confirms."""
+    await asyncio.Event().wait()
+
+
 class _Steps:
     """A color loop on one light, driven a frame at a time from _ctx(0)."""
 
@@ -1098,10 +1103,54 @@ class TestColorloopLevelOnAWholeLight:
 
         assert steps.writes == [
             (130, 0.8, 1.0),
-            (126, 0.4, 0.05),
+            (126, 0.4, 0.0),
             (130, 0.4, 0.45),
             (140, 0.4, 1.0),
         ]
+
+    async def test_the_step_waits_until_the_light_has_a_change(self) -> None:
+        """Sent sooner, it would stretch the change over the rest of the step."""
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+        arrived = asyncio.Event()
+
+        async def slow(_color: HSBK, duration: float) -> None:
+            await arrived.wait()
+
+        steps.light.set_color.side_effect = slow
+        steps.level.change(0.5, 0.0, now=0.5)
+        await steps.play(0.5, 0.75)
+        assert steps.writes[1:] == [(126, 0.4, 0.0)]
+
+        arrived.set()
+        await asyncio.sleep(0)
+        await steps.play(0.75, 1)
+
+        assert steps.writes[2:] == [(130, 0.4, 0.25)]
+
+    async def test_another_change_does_not_wait_for_the_last(self) -> None:
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+        steps.light.set_color.side_effect = _never
+        steps.level.change(0.5, 0.0, now=0.5)
+        await steps.play(0.5, 0.6)
+
+        steps.level.change(0.25, 0.0, now=0.6)
+        await steps.play(0.6, 0.65)
+
+        assert steps.writes[1:] == [(126, 0.4, 0.0), (127, 0.2, 0.0)]
+        steps.effect._writer_closed(steps.writer)
+
+    async def test_a_light_that_never_answers_still_gets_later_steps(self) -> None:
+        steps = _Steps(_loop(), Level())
+        await steps.play(0, 0.5)
+        steps.light.set_color.side_effect = _never
+        steps.level.change(0.5, 0.0, now=0.5)
+
+        await steps.play(0.5, 2)
+
+        assert steps.writes[1:] == [(126, 0.4, 0.0), (140, 0.4, 0.45)]
+        steps.effect._writer_closed(steps.writer)
 
     async def test_a_fade_shorter_than_a_step_ends_on_time(self) -> None:
         steps = _Steps(_loop(), Level())
@@ -1142,7 +1191,7 @@ class TestColorloopLevelOnAWholeLight:
         steps.level.change(1.0, 0.0, now=0.74)
         await steps.play(0.75, 1)
 
-        assert steps.writes[2:] == [(128, 0.8, 0.05), (130, 0.8, 0.2)]
+        assert steps.writes[2:] == [(128, 0.8, 0.0), (130, 0.8, 0.2)]
 
     async def test_a_fade_shorter_than_a_frame_is_a_change_at_once(self) -> None:
         steps = _Steps(_loop(), Level())
@@ -1151,7 +1200,7 @@ class TestColorloopLevelOnAWholeLight:
         steps.level.change(0.5, 0.01, now=0.5)
         await steps.play(0.5, 1)
 
-        assert steps.writes[1:] == [(126, 0.4, 0.05), (130, 0.4, 0.45)]
+        assert steps.writes[1:] == [(126, 0.4, 0.0), (130, 0.4, 0.45)]
 
     async def test_a_change_does_not_turn_a_settled_color_back(self) -> None:
         """With a short transition the step's color is reached early and held."""
@@ -1163,7 +1212,7 @@ class TestColorloopLevelOnAWholeLight:
 
         assert steps.writes == [
             (130, 0.8, 0.25),
-            (130, 0.4, 0.05),
+            (130, 0.4, 0.0),
             (140, 0.4, 0.25),
         ]
 
@@ -1176,7 +1225,7 @@ class TestColorloopLevelOnAWholeLight:
 
         assert steps.writes == [
             (130, 0.8, 0.5),
-            (126, 0.4, 0.05),
+            (126, 0.4, 0.0),
             (130, 0.4, 0.2),
             (140, 0.4, 0.5),
         ]
@@ -1211,7 +1260,7 @@ class TestColorloopLevelOnAWholeLight:
         await steps.play(0.6, 1)
 
         assert steps.reported == (100, 0.2)
-        assert steps.writes == [(100, 0.4, 0.25), (100, 0.2, 0.05)]
+        assert steps.writes == [(100, 0.4, 0.25), (100, 0.2, 0.0)]
 
     async def test_a_change_during_the_first_transition_keeps_its_hue_on_course(
         self,
@@ -1230,7 +1279,7 @@ class TestColorloopLevelOnAWholeLight:
         # 64 at 0.1 seconds, then on to 100 by the original 0.25
         assert steps.writes == [
             (100, 0.4, 0.25),
-            (76, 0.56 / 2, 0.05),
+            (76, 0.56 / 2, 0.0),
             (100, 0.2, 0.1),
         ]
 
@@ -1246,7 +1295,7 @@ class TestColorloopLevelOnAWholeLight:
         await steps.play(0, 1)
 
         colors = [call.args[0] for call in steps.light.set_color.call_args_list]
-        assert steps.writes == [(120, 0.4, 0.05), (130, 0.4, 0.95)]
+        assert steps.writes == [(120, 0.4, 0.0), (130, 0.4, 0.95)]
         # A twentieth of the way from 0.5 to the 0.9 the effect draws
         assert [c.saturation for c in colors] == [pytest.approx(0.52), 0.9]
 
@@ -1330,7 +1379,7 @@ class TestColorloopLevelOnAComponent:
         # 125.5 degrees rounds to even, as the effect rounds every hue
         assert self._sends(writers[0]) == [
             (_hue_at(1.0), 1000),
-            (_dimmed(0.55, 0.5), 50),
+            (_dimmed(0.55, 0.5), 0),
             (_dimmed(1.0, 0.5), 450),
         ]
 
@@ -1356,7 +1405,7 @@ class TestColorloopLevelOnAComponent:
         self._play(effect, writers, levels, 0, 1)
 
         assert self._sends(writers[0]) == [
-            (_dimmed(0.05, 0.5), 50),
+            (_dimmed(0.05, 0.5), 0),
             (_dimmed(1.0, 0.5), 950),
         ]
 
@@ -1409,7 +1458,7 @@ class TestColorloopLevelOnAComponent:
         self._play(effect, writers, levels, 0.5, 2)
 
         assert self._sends(writers[1])[1:] == [
-            (_dimmed(0.55, 0.5), 50),
+            (_dimmed(0.55, 0.5), 0),
             (_dimmed(1.0, 0.5), 450),
             (_dimmed(1.75, 0.5), 750),
             (_dimmed(2.0, 0.5), 250),
@@ -1420,7 +1469,7 @@ class TestColorloopLevelOnAComponent:
             if c.kwargs.get("settled")
         ]
         assert staged == [
-            (_dimmed(0.55, steps_level(0.55 / 1.75)), 50),
+            (_dimmed(0.55, steps_level(0.55 / 1.75)), 0),
             (_dimmed(1.0, steps_level(1.0 / 1.75)), 450),
             (_dimmed(1.75, 0.5), 750),
             (_dimmed(2.0, 0.5), 250),
@@ -1441,7 +1490,7 @@ class TestColorloopLevelOnAComponent:
         self._play(effect, writers, levels, 0.3, 1)
 
         assert self._sends(writers[0])[2:] == [
-            (_dimmed(0.35, 0.5), 50),
+            (_dimmed(0.35, 0.5), 0),
             (_dimmed(1.0, 0.5), 650),
         ]
 
@@ -1457,7 +1506,7 @@ class TestColorloopLevelOnAComponent:
         self._play(effect, writers, levels, 0.5, 1)
 
         settled = scale_frame([_hue_at(1.0)], 0.5)[0]
-        assert self._sends(writers[0])[1:] == [(settled, 50), (settled, 450)]
+        assert self._sends(writers[0])[1:] == [(settled, 0), (settled, 450)]
 
 
 class TestColorloopNotesWhatShows:
@@ -1597,7 +1646,7 @@ class TestColorloopStartsFromTheLightsOwnColor:
         # Three twentieths of the way from 0.01 to the 0.8 the effect draws
         assert steps.writes == [
             (130, 0.8, 1.0),
-            (122, (0.01 + 0.79 * 0.15) / 2, 0.05),
+            (122, (0.01 + 0.79 * 0.15) / 2, 0.0),
             (130, 0.4, 0.85),
         ]
 

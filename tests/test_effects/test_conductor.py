@@ -1610,7 +1610,7 @@ class TestColorloopLevels:
             await writes.after(2)
 
             assert writes.made == [
-                (pytest.approx(0.4), pytest.approx(0.05)),
+                (pytest.approx(0.4), 0.0),
                 (pytest.approx(0.4), pytest.approx(9.9)),
             ]
             await conductor.stop([bulb])

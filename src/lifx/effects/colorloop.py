@@ -53,6 +53,8 @@ class _Schedule:
         color_to: Elapsed seconds at which that step's color is reached
         resumes: True if the last write stopped early for a level, so the
             next one takes the step's color the rest of the way
+        jumped: True if the last write applied a level at once, so the light
+            has to have it before the next one starts a fade
     """
 
     next_at: float = 0.0
@@ -62,6 +64,7 @@ class _Schedule:
     color_from: float = 0.0
     color_to: float = 0.0
     resumes: bool = False
+    jumped: bool = False
 
 
 @dataclasses.dataclass
@@ -163,7 +166,8 @@ class EffectColorloop(FrameEffect):
 
     Each write is scaled by the level its participant has when the write ends,
     so the firmware follows a fading level as it follows the hue. A level that
-    changes part-way through a step is written at once, and a fade that ends
+    changes part-way through a step is written at once, with no transition, and
+    a whole light confirms it before the step goes on. A fade that ends
     part-way through one gets a write that ends with it; a further write then
     takes the color the rest of the way.
 
@@ -423,6 +427,16 @@ class EffectColorloop(FrameEffect):
             if slot:
                 writer.stage(frame)
             return
+        if (
+            schedule.jumped
+            and not changed
+            and self._write_in_flight(writer)
+            and now < schedule.next_at + self._step
+        ):
+            # The light may not have the new level yet. A fade sent now could
+            # start from the old one and stretch the change over the step, and
+            # would end the retries of the write that carries it.
+            return
 
         frame_time = 1 / self.fps
         step = int(now // self._step)
@@ -457,6 +471,7 @@ class EffectColorloop(FrameEffect):
             level.unsent and level.ends_at - self._started_at <= now for level in levels
         )
         for_level = bool(fades) or at_once
+        jumps = at_once or (bool(fades) and min(fades) <= now + frame_time)
         if for_level:
             level_due_at = now if at_once else min(fades)
             ends_at = min(ends_at, max(level_due_at, now + frame_time))
@@ -473,6 +488,11 @@ class EffectColorloop(FrameEffect):
             else:
                 # A shortened write never runs past the fade it was shortened for.
                 duration = min(self.transition, duration)
+
+        if jumps:
+            # A transition, however short, would be cut off part-way by the
+            # next write if this one arrived late.
+            duration = 0.0
 
         target = self._draw_at(ctx, step_ends_at if for_level else ends_at)
         written_key = self._frame_key(idx, writer)
@@ -563,6 +583,7 @@ class EffectColorloop(FrameEffect):
         schedule.color_from = color_from
         schedule.color_to = color_to
         schedule.resumes = for_level
+        schedule.jumped = jumps
 
     def _note_origin(
         self, light: Light, component: ComponentName | None, color: HSBK
@@ -738,6 +759,11 @@ class EffectColorloop(FrameEffect):
         write = self._writes.pop(writer, None)
         if write is not None:
             write.cancel()
+
+    def _write_in_flight(self, writer: object) -> bool:
+        """Whether a whole light has yet to confirm its last color write."""
+        write = self._writes.get(writer)
+        return write is not None and not write.done()
 
     def _write_color(
         self,
