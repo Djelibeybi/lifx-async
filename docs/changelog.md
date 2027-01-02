@@ -2,6 +2,46 @@
 
 <!-- version list -->
 
+## v8.2.0 (2027-01-02)
+
+### Bug Fixes
+
+- **effects**: Catch up a color whose time passed while a light confirmed
+  ([`70ed696`](https://github.com/Djelibeybi/lifx-async/commit/70ed6967b05fac644c0085a819f991b12095daf8))
+
+- **effects**: Keep a color loop running on components of two lights
+  ([`1504aec`](https://github.com/Djelibeybi/lifx-async/commit/1504aecbba1f43f19831ac6a2588172b28af23ef))
+
+- **effects**: Keep get_last_frame() moving after another effect stops
+  ([`c659e83`](https://github.com/Djelibeybi/lifx-async/commit/c659e830badf296cc2ac7aeb6048ca09c0f668be))
+
+- **effects**: Keep the hue on course when a level splits the first color step
+  ([`d9aae92`](https://github.com/Djelibeybi/lifx-async/commit/d9aae92ad1630ba6c644f5617249d709ed68f6e4))
+
+- **effects**: Report a color loop's color from the writes it made
+  ([`3f60a07`](https://github.com/Djelibeybi/lifx-async/commit/3f60a07b6d24e6e6f119754eaffa41b852e7539e))
+
+- **effects**: Report only frames that were sent from get_last_frame()
+  ([`72b5d65`](https://github.com/Djelibeybi/lifx-async/commit/72b5d651135ce0473a6c99c8802056bca6b8bdfa))
+
+- **effects**: Show a level changed before the first color loop write at once
+  ([`741f8d0`](https://github.com/Djelibeybi/lifx-async/commit/741f8d092af30de9cd9fc5b14c97c2b43dd0a9b7))
+
+- **effects**: Show instant level changes at once and read taken-over lights right
+  ([`335ce15`](https://github.com/Djelibeybi/lifx-async/commit/335ce155e33814a3f6a376d3cfb5628667eefb14))
+
+- **effects**: Start a color loop from the color the light really shows
+  ([`e95d2ed`](https://github.com/Djelibeybi/lifx-async/commit/e95d2edf8abb312228fa7b9adf7ed7c7498333e6))
+
+- **effects**: Stop a late packet stretching an immediate level change
+  ([`2e0e57f`](https://github.com/Djelibeybi/lifx-async/commit/2e0e57f23f3f8eb98c85e877c491ff25f2d4f0d0))
+
+### Features
+
+- **effects**: Set each light's brightness while an effect runs
+  ([`feeb2c8`](https://github.com/Djelibeybi/lifx-async/commit/feeb2c8774fd1ac5f74dcefbd2fffe977250d62f))
+
+
 ## v8.1.10 (2026-12-31)
 
 ### Bug Fixes
