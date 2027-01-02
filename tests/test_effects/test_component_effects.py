@@ -836,6 +836,32 @@ class TestCeilingComponentEffects:
             assert await ceiling.get_uplight_color() == DIM_BLUE
 
 
+@pytest.mark.emulator
+async def test_one_colour_loop_runs_on_components_of_two_lights(
+    ceiling_device, mirror_device
+):
+    async with ceiling_device as ceiling, mirror_device as mirror:
+        await _prepare(ceiling)
+        await mirror.set_power(True)
+        participants = [ceiling.uplight, mirror.front]
+        conductor = Conductor()
+        loop = EffectColorloop(period=9, change=10, brightness=0.5)
+        await conductor.start(loop, participants)
+        uplight_hues: set[float] = set()
+        front_hues: set[float] = set()
+
+        async def both_keep_moving() -> bool:
+            uplight_hues.add((await _tile(ceiling))[UPLIGHT].hue)
+            front_hues.add((await mirror.get_front_colors())[0].hue)
+            return min(len(uplight_hues), len(front_hues)) >= 4
+
+        try:
+            await _eventually(both_keep_moving)
+            assert [conductor.effect(x) for x in participants] == [loop, loop]
+        finally:
+            await conductor.stop(participants)
+
+
 async def test_a_component_takes_frame_effects_only():
     ceiling = CeilingLight(serial="d073d5000176", ip="192.0.2.10")
 

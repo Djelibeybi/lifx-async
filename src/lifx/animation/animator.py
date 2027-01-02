@@ -289,13 +289,15 @@ class AnimatorWriter:
         on slots no writer in ``own`` draws on count.
 
         Args:
-            own: Writers that belong to the same effect as this one
+            own: Writers that belong to the same effect as this one, on
+                this light or any other
 
         Returns:
             The time left of the soonest such fade, or None if none runs
         """
         animator = self._animator
-        mine = {animator._slot_writers[w].component for w in own if w._slot}
+        # An effect may also draw on other lights, whose tiles are not this one.
+        mine = {w.component for w in own if self.shares_tile_with(w)}
         now = time.monotonic()
         left = [
             fade.remaining(now)
