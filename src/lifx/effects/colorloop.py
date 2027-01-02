@@ -397,6 +397,9 @@ class EffectColorloop(FrameEffect):
                     staged_at=ctx.elapsed_s,
                 )
                 return
+            # Color loop sends the tile itself from here. Its own sends must not
+            # pass for another effect's frame carrying what was staged earlier.
+            self._staged.pop(writer, None)
             if writer.hold_remaining > 0 and not _on_thread(self.participants[idx]):
                 # Frames show the other light component's fade exactly.
                 writer.streaming = True

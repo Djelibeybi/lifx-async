@@ -1520,6 +1520,27 @@ class TestColorloopNotesWhatShows:
         ]
         assert last_frame(effect, key) == [color.with_brightness(0.4)]
 
+    def test_a_frame_never_carried_does_not_hide_the_next_write(self) -> None:
+        """The other effect may stop before it sends the color left for it."""
+        effect, slot, _ = self._set_up(shared=True)
+        key = ("d073d5000001", "uplight")
+        effect._drawn_frames = {key: ([HSBK(120, 0.9, 0.8, 3500)], 0.5)}
+        effect._deliver(0, slot, [_hue_at(0)], _ctx(0), False)
+
+        def send(*_: Any, **__: Any) -> AnimatorStats:
+            slot.tiles_sent += 1
+            return AnimatorStats(packets_sent=1, total_time_ms=0.0)
+
+        slot.send_frame.side_effect = send
+        slot.tile_shared.return_value = False
+        for elapsed in (0.0, 0.05, 0.5):
+            effect._deliver(0, slot, [_hue_at(elapsed)], _ctx(elapsed), False)
+
+        # Half-way through the step that takes it from 120 to 130
+        frame = last_frame(effect, key)
+        assert frame is not None
+        assert frame[0].hue == pytest.approx(125)
+
     def test_a_frame_with_no_colors_kept_still_shows_its_level(self) -> None:
         """An effect drawn straight to protocol colors has no last frame."""
         effect, slot, shown = self._set_up(shared=True)
