@@ -155,8 +155,10 @@
     "commitMessageTopic": "lock file",
     "automerge": true
   },
-  "dependencyDashboard": true,
-  "dependencyDashboardTitle": "Dependency Dashboard",
-  "dependencyDashboardHeader": "This dashboard shows all pending dependency updates for lifx-async.",
-  "dependencyDashboardFooter": "Configure Renovate by editing `renovate.json`"
+  "dependencyDashboard": {
+    "enabled": true,
+    "title": "Dependency Dashboard",
+    "header": "This dashboard shows all pending dependency updates for lifx-async.",
+    "footer": "Configure Renovate by editing `renovate.json`"
+  }
 }
