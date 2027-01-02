@@ -64,6 +64,8 @@ src/lifx/effects/
 ├── base.py                  # LIFXEffect abstract base class
 ├── frame_effect.py          # FrameEffect base class + FrameContext
 ├── conductor.py             # Conductor orchestrator
+├── overlap.py               # Which effect keeps a light or light component
+├── level.py                 # Level: a participant's brightness level and its fade
 ├── pulse.py                 # EffectPulse implementation
 ├── colorloop.py             # EffectColorloop (FrameEffect) implementation
 ├── rainbow.py               # EffectRainbow (FrameEffect) implementation
@@ -90,6 +92,7 @@ src/lifx/effects/
 - Power on devices if needed
 - Execute effects via `effect.async_perform()`
 - Restore device state after effects complete
+- Hold each participant's brightness level, and change it with `set_brightness()`
 - Handle concurrent effects on different devices
 - Provide thread-safe state management with `asyncio.Lock()`
 
@@ -141,6 +144,7 @@ class LIFXEffect(ABC):
 - Run frame loop with timing control (fps, duration, stop_event)
 - Create `FrameContext` per device per frame with timing and layout info
 - Convert user-friendly HSBK colors to protocol tuples
+- Scale each frame by its participant's level (see [Brightness Levels](#brightness-levels))
 - Dispatch frames via Animators (set by Conductor)
 - Provide `async_setup()` hook for pre-loop initialization
 
@@ -253,6 +257,10 @@ Associates effect with its pre-state:
 class RunningEffect:
     effect: LIFXEffect    # Effect instance
     prestate: PreState    # Captured state
+    task: asyncio.Task[None]  # The run's background task
+    level: Level          # Brightness level, and any fade it is part-way through
+    shown: ShownLevel     # The level the light itself shows
+    restore_brightness: float | None  # Last level set_brightness() set, if any
 ```
 
 ## Effect Lifecycle
@@ -376,7 +384,7 @@ await effect.async_play()
 **Timing:**
 
 - EffectPulse: `period * cycles` seconds
-- EffectColorloop: Runs indefinitely at calculated FPS
+- EffectColorloop: Runs indefinitely, writing once per step
 
 ### 6. State Restoration & Cleanup
 
@@ -544,6 +552,25 @@ await asyncio.sleep(0.3)
 ```
 
 Without these delays, subsequent operations may arrive before device finishes processing, causing state corruption.
+
+#### Restoring at a Brightness
+
+If `set_brightness()` was called during the run, `prestate_at()` scales the captured state before it is restored. The scale is the last level set divided by the brightest captured color, taken from every zone or pixel, because `PreState.color` is only the first. A light component uses its own cells. On a Ceiling or Mirror, the stored colors of each lit component are scaled with the restored ones, and a dark component's are left alone. If the brightest color is 0, nothing is scaled.
+
+The state is scaled before `DeviceStateManager.restore_state()` sees it, so its settle window remembers what the light really got back. The paint record is dropped, as `Light.set_brightness()` drops it.
+
+### Brightness Levels
+
+A participant's `Level` is what counts as full brightness for it. The Conductor creates it and shares the same object with the running `FrameEffect`.
+
+- **Scaling is central.** The frame loop scales each protocol frame after clamping it, so effects that override `generate_protocol_frame()` are covered too. At a level of 1.0 the frame is passed on untouched.
+- **Fades come from the clock.** Each frame asks for the level at that moment, on a half-sine curve, so a late or dropped frame does not stretch a fade. Both rings of a whole-light Mirror are one participant with one level.
+- **Current and target are separate.** Frames use the current level; a restore uses the target.
+- **EffectColorloop schedules writes.** It writes once per step, so each write is scaled by the level due when it ends. A light runs one transition at a time, so a change or the end of a fade part-way through a step gets a shorter write, followed by one that finishes the step. Writers that share a tile share those writes.
+
+When a run is replaced, `Inherited` carries the prior state, a copy of the level with its fade, and the brightness the restore owes. A whole-light effect that moves onto one light component takes its level along. A whole light that takes over component effects has no single level to inherit, so it starts at 1.0, and each component's part of the merged prior state is scaled by what that component was owed.
+
+A level only reaches the light with the next frame or write, over that one's transition. `ShownLevel` tracks what the light shows meanwhile, so a color loop that reads its starting colors from a light it has just taken over can work out their full brightness, even if the level changed after the last frame was sent.
 
 ### Prestate Inheritance
 

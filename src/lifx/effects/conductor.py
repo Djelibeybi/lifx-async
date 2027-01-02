@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import weakref
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, cast
@@ -27,17 +28,27 @@ from lifx.effects.const import POWER_ON_TRANSITION_DURATION
 from lifx.effects.frame_effect import (
     FrameEffect,
     add_writers,
+    drop_level,
     drop_participant,
     last_frame,
+    lend_levels,
     lend_writers,
+    note_setup_levels,
+    read_joining,
 )
+from lifx.effects.level import Level, ShownLevel, check_duration, check_level
 from lifx.effects.models import (
     ParticipantKey,
     PreState,
     RunningEffect,
     participant_key,
 )
-from lifx.effects.overlap import OverlapRules, TakenComponents, inherit_components
+from lifx.effects.overlap import (
+    Inherited,
+    OverlapRules,
+    TakenComponents,
+    inherit_components,
+)
 from lifx.effects.participants import (
     Member,
     drawn_lights,
@@ -47,7 +58,7 @@ from lifx.effects.participants import (
     ring_names,
 )
 from lifx.effects.scroll import EffectScroll
-from lifx.effects.state_manager import DeviceStateManager
+from lifx.effects.state_manager import DeviceStateManager, prestate_at
 
 if TYPE_CHECKING:
     from lifx.devices.component.light import ComponentMatrixLight
@@ -56,6 +67,10 @@ if TYPE_CHECKING:
     from lifx.effects.participants import Participant
 
 _LOGGER = logging.getLogger(__name__)
+
+# A participant to restore: its light and light component, its prior state and
+# the level last set during its run, if any. The arguments of _restore().
+_Restore = tuple["Light", "ComponentName | None", PreState, "float | None"]
 
 
 class Conductor(OverlapRules):
@@ -117,9 +132,12 @@ class Conductor(OverlapRules):
         """Return the most recent HSBK frame sent to a device, or None.
 
         For frame-based effects, returns the list of HSBK colors from the
-        most recent call to generate_frame() for this device. Returns None
-        if no effect is running on the device, the effect is not frame-based,
-        no frame has been generated yet, or the effect overrides
+        most recent generate_frame() sent to this device, scaled by its level
+        as they were sent. A frame held back because the device is still busy
+        is not reported. EffectColorloop writes once per step and the device
+        fades in between, so its frame is the color of the moment. Returns
+        None if no effect is running on the device, the effect is not
+        frame-based, no frame has been sent yet, or the effect overrides
         generate_protocol_frame() directly (bypassing HSBK construction).
 
         Args:
@@ -161,12 +179,87 @@ class Conductor(OverlapRules):
             return whole
         return frame
 
+    def brightness(self, light: Participant) -> float | None:
+        """Return a participant's brightness level now, or None if it has none.
+
+        The level is what counts as full brightness for the participant: each
+        brightness its effect draws is multiplied by it. During a fade it is
+        the level at this moment.
+
+        Args:
+            light: The light or light component to query
+
+        Returns:
+            The level, more than 0 and at most 1, or None if no effect that
+            draws frames runs on the participant itself
+
+        Example:
+            ```python
+            await conductor.set_brightness(light, 0.3)
+            print(conductor.brightness(light))  # 0.3
+            ```
+        """
+        running = self._running.get(key_of(light))
+        if running is None or not isinstance(running.effect, FrameEffect):
+            return None
+        return running.level.at(time.monotonic())
+
+    async def set_brightness(
+        self, light: Participant, brightness: float, duration: float = 0.0
+    ) -> None:
+        """Set one participant's brightness level while its effect runs.
+
+        The effect carries on, and so do its other participants. Zones and
+        pixels keep their brightness relative to each other. A fade starts
+        from the level at this moment, so changing it part-way does not make
+        the light jump.
+
+        When the effect ends, the participant's original colors come back
+        with the brightest of them at the last level set here, or at the
+        level a fade was heading for.
+
+        Returns once the change is set up, without waiting for a fade.
+
+        Args:
+            light: The light or light component to change. It must itself be
+                a participant of an effect that draws frames on this
+                Conductor: a light component a whole-light effect draws on
+                is not one.
+            brightness: The level, more than 0 and at most 1
+            duration: Seconds to fade over (default 0.0, from the next frame)
+
+        Raises:
+            ValueError: If ``brightness`` or ``duration`` is out of range
+            RuntimeError: If no effect that draws frames runs on the
+                participant itself on this Conductor
+
+        Example:
+            ```python
+            await conductor.set_brightness(light, 0.3)
+            await conductor.set_brightness(light, 0.8, duration=5)
+            ```
+        """
+        check_level(brightness)
+        check_duration(duration)
+        # Under the lock, so the change never lands on a run being replaced
+        # or restored and then quietly disappears.
+        async with self._lock:
+            running = self._running.get(key_of(light))
+            if running is None or not isinstance(running.effect, FrameEffect):
+                raise RuntimeError(
+                    f"{light!r} runs no effect that draws frames on this Conductor, "
+                    "so it has no brightness level to set"
+                )
+            running.level.change(float(brightness), duration, time.monotonic())
+            running.restore_brightness = float(brightness)
+
     async def start(
         self,
         effect: LIFXEffect,
         participants: Sequence[Participant],
         *,
         enable_thread: bool = False,
+        brightness: float | Sequence[float] | None = None,
     ) -> None:
         """Start an effect on one or more lights or light components.
 
@@ -188,13 +281,25 @@ class Conductor(OverlapRules):
         refused. An effect that streams no frames, such as EffectPulse or
         EffectColorloop, is never refused.
 
+        ``brightness`` gives each participant its level: what counts as full
+        brightness for it while the effect runs. Change one later with
+        ``set_brightness()``. A starting level does not change what stopping
+        the effect restores.
+
         Args:
             effect: The effect instance to execute
             participants: Lights and light components to apply effect to
             enable_thread: Stream frames to lights evidenced as Thread
                 anyway. Off by default.
+            brightness: One level for every participant, or one for each in
+                the same order, each more than 0 and at most 1. By default a
+                participant keeps the level of the effect this one replaces
+                on it, and any other starts at 1.0.
 
         Raises:
+            ValueError: If a level is out of range, the number of levels is
+                not the number of participants, or the effect draws no frames
+                and so has no levels
             LifxTimeoutError: If light state capture times out
             LifxDeviceNotFoundError: If light becomes unreachable
             LifxUnsupportedCommandError: If the effect draws frames, a
@@ -206,6 +311,11 @@ class Conductor(OverlapRules):
             # Start pulse effect on all lights
             effect = EffectPulse(mode="breathe", cycles=3)
             await conductor.start(effect, group.lights)
+
+            # Two lights in one run, each at its own brightness
+            await conductor.start(
+                EffectAurora(), [light1, light2], brightness=[0.4, 0.9]
+            )
             ```
         """
         await self._start(
@@ -214,6 +324,7 @@ class Conductor(OverlapRules):
             enable_thread=enable_thread,
             supplied={},
             ends_paint=True,
+            levels=_levels_by_key(effect, participants, brightness),
         )
 
     async def _start(
@@ -224,6 +335,7 @@ class Conductor(OverlapRules):
         enable_thread: bool,
         supplied: Mapping[ParticipantKey, PreState],
         ends_paint: bool = False,
+        levels: Mapping[ParticipantKey, float] | None = None,
     ) -> None:
         """Start an effect, as ``start()`` does, with supplied prior states.
 
@@ -240,6 +352,7 @@ class Conductor(OverlapRules):
             ends_paint: Forget the theme or mood each taking-part light
                 remembers, before the effect's first frame. A mood
                 animation sets its own record, so it leaves this off.
+            levels: The levels the caller asked for, by participant key
         """
         _refuse_thread_frames(
             effect, participants, "Conductor.start()", enable_thread=enable_thread
@@ -270,13 +383,16 @@ class Conductor(OverlapRules):
                 resolve(participant)[0]._clear_paint_record()
 
         async with self._keeping_colors(filtered_participants):
-            await self._take_over_and_start(effect, filtered_participants, supplied)
+            await self._take_over_and_start(
+                effect, filtered_participants, supplied, levels or {}
+            )
 
     async def _take_over_and_start(
         self,
         effect: LIFXEffect,
         filtered_participants: list[Participant],
         supplied: Mapping[ParticipantKey, PreState],
+        asked: Mapping[ParticipantKey, float],
     ) -> None:
         """Start an effect on compatible participants, over what they run.
 
@@ -284,6 +400,7 @@ class Conductor(OverlapRules):
             effect: The effect instance to execute
             filtered_participants: The compatible lights and light components
             supplied: Prior states by participant key; see ``_start()``
+            asked: The levels the caller asked for, by participant key
         """
         # Newest wins: stop whatever each participant already runs, with no
         # restore in between, before this effect captures or inherits.
@@ -301,7 +418,7 @@ class Conductor(OverlapRules):
             for light, component in members:
                 key = participant_key(light, component)
                 if key in inherited:
-                    prestates[key] = inherited[key]
+                    prestates[key] = inherited[key].prestate
                 elif key in supplied:
                     prestates[key] = supplied[key]
                 else:
@@ -336,6 +453,11 @@ class Conductor(OverlapRules):
                 )
                 prestates.update(zip((key for key, _ in to_capture), captured))
             inherit_components(prestates, components)
+            levels = {key: _level_for(key, asked, inherited) for key in prestates}
+            shown = {
+                key: inherited[key].shown if key in inherited else ShownLevel()
+                for key in prestates
+            }
 
             # Set up animators for frame-based effects
             if isinstance(effect, FrameEffect):
@@ -349,6 +471,14 @@ class Conductor(OverlapRules):
                 await self._power_on_components(effect, filtered_participants)
                 animators = await self._create_animators(effect, filtered_participants)
                 lend_writers(effect, animators)
+                lend_levels(effect, levels, shown)
+                note_setup_levels(
+                    effect,
+                    [
+                        shown[participant_key(*member)].at(time.monotonic())
+                        for member in members
+                    ],
+                )
                 try:
                     await effect.async_setup(setup)
                 except BaseException:
@@ -366,6 +496,9 @@ class Conductor(OverlapRules):
                     effect=effect,
                     prestate=prestates[key],
                     task=task,
+                    level=levels[key],
+                    restore_brightness=_owed(key, inherited),
+                    shown=shown[key],
                 )
 
     async def stop(self, lights: Sequence[Participant]) -> None:
@@ -378,6 +511,10 @@ class Conductor(OverlapRules):
         moved onto one; a light component stops only its own effect. Any
         other participants of the same run carry on: the run ends only when
         its last participant stops.
+
+        A participant whose level ``set_brightness()`` changed gets its
+        original colors back with the brightest of them at the last level
+        set, even if a fade had not reached it yet.
 
         Args:
             lights: Lights and light components to stop
@@ -425,6 +562,7 @@ class Conductor(OverlapRules):
         lights: Sequence[Participant],
         *,
         enable_thread: bool = False,
+        brightness: float | Sequence[float] | None = None,
     ) -> None:
         """Add lights or light components to a running effect without restarting it.
 
@@ -441,8 +579,13 @@ class Conductor(OverlapRules):
             lights: Lights and light components to add
             enable_thread: Stream frames to lights evidenced as Thread
                 anyway. Off by default.
+            brightness: One level for every light added, or one for each in
+                the same order, as in ``start()``. A participant that is
+                already running this effect is skipped and keeps its level;
+                use ``set_brightness()`` to change it.
 
         Raises:
+            ValueError: If ``brightness`` is refused, as in ``start()``
             LifxUnsupportedCommandError: If the effect draws frames, a light
                 is evidenced as Thread and ``enable_thread`` is False
 
@@ -452,6 +595,7 @@ class Conductor(OverlapRules):
             await conductor.add_lights(effect, [new_light])
             ```
         """
+        levels = _levels_by_key(effect, lights, brightness)
         _refuse_thread_frames(
             effect, lights, "Conductor.add_lights()", enable_thread=enable_thread
         )
@@ -462,21 +606,25 @@ class Conductor(OverlapRules):
             return
 
         async with self._keeping_colors(compatible):
-            await self._take_over_and_add(effect, compatible)
+            await self._take_over_and_add(effect, compatible, levels)
 
     async def _take_over_and_add(
-        self, effect: LIFXEffect, compatible: list[Participant]
+        self,
+        effect: LIFXEffect,
+        compatible: list[Participant],
+        asked: Mapping[ParticipantKey, float],
     ) -> None:
         """Add compatible participants to an effect, over what they run.
 
         Args:
             effect: The effect to add them to
             compatible: The compatible lights and light components
+            asked: The levels the caller asked for, by participant key
         """
         # Newest wins, as in start(): a light running another effect leaves
         # that run with no restore in between. An effect that is not running
         # here takes no light from anywhere.
-        inherited: dict[ParticipantKey, PreState] = {}
+        inherited: dict[ParticipantKey, Inherited] = {}
         components: TakenComponents = {}
         if any(running.effect is effect for running in self._running.values()):
             inherited, components = await self._take_over(effect, compatible)
@@ -519,13 +667,28 @@ class Conductor(OverlapRules):
             captured = await asyncio.gather(
                 *(self._state_manager.capture_state(resolve(p)[0]) for p in to_capture)
             )
-            prestates = dict(inherited)
+            prestates = {key: taken.prestate for key, taken in inherited.items()}
             prestates.update(zip([key_of(p) for p in to_capture], captured))
             inherit_components(prestates, components)
+            levels = {key: _level_for(key, asked, inherited) for key in prestates}
+            shown = {
+                key: inherited[key].shown if key in inherited else ShownLevel()
+                for key in prestates
+            }
 
             # Create animators for frame-based effects
             if isinstance(effect, FrameEffect):
                 await self._power_on_components(effect, new_participants)
+                lend_levels(effect, levels, shown)
+                await read_joining(
+                    effect,
+                    [
+                        (light, name)
+                        for participant in new_participants
+                        for light, component in [resolve(participant)]
+                        for name in ring_names(participant) or (component,)
+                    ],
+                )
                 new_animators = await self._create_animators(effect, new_participants)
                 add_writers(effect, new_animators)
 
@@ -539,6 +702,9 @@ class Conductor(OverlapRules):
                     effect=effect,
                     prestate=prestates[key],
                     task=task,
+                    level=levels[key],
+                    restore_brightness=_owed(key, inherited),
+                    shown=shown[key],
                 )
 
             _LOGGER.debug(
@@ -581,7 +747,7 @@ class Conductor(OverlapRules):
     async def _remove(self, members: list[Member], *, restore_state: bool) -> None:
         """Remove each light or light component from its run; see remove_lights()."""
         tasks_to_cancel: set[asyncio.Task[None]] = set()
-        to_restore: list[tuple[Light, ComponentName | None, PreState]] = []
+        to_restore: list[_Restore] = []
 
         async with self._lock:
             for light, component in members:
@@ -606,10 +772,19 @@ class Conductor(OverlapRules):
                         drop_participant(effect, idx)
                     else:
                         del effect.participants[idx]
+                if isinstance(effect, FrameEffect):
+                    drop_level(effect, key)
 
                 # Track for restoration
                 if restore_state:
-                    to_restore.append((light, component, running.prestate))
+                    to_restore.append(
+                        (
+                            light,
+                            component,
+                            running.prestate,
+                            running.restore_brightness,
+                        )
+                    )
 
                 # Check if this was the last participant
                 remaining = sum(
@@ -659,19 +834,37 @@ class Conductor(OverlapRules):
             light: The light leaving its runs
 
         Returns:
-            The state stopping whatever the light runs next restores
+            The state stopping whatever the light runs next restores, at the
+            brightness last set on it during the runs it leaves
         """
         inherited, components = await self._take_over(None, [light])
-        prestates = dict(inherited)
+        prestates = {
+            key: prestate_at(light, None, taken.prestate, taken.restore_brightness)
+            for key, taken in inherited.items()
+        }
         if light.serial not in prestates:
             prestates[light.serial] = await self._state_manager.capture_state(light)
         inherit_components(prestates, components)
         return prestates[light.serial]
 
     async def _restore(
-        self, light: Light, component: ComponentName | None, prestate: PreState
+        self,
+        light: Light,
+        component: ComponentName | None,
+        prestate: PreState,
+        brightness: float | None = None,
     ) -> None:
-        """Restore a whole light, or one light component of it."""
+        """Restore a whole light, or one light component of it.
+
+        Args:
+            light: The light to restore
+            component: The light component to restore, or None for the light
+            prestate: The state from before any effect
+            brightness: The level last set during the run, if any. The state
+                is scaled before the state manager sees it, so its settle
+                window remembers what the light really got back.
+        """
+        prestate = prestate_at(light, component, prestate, brightness)
         if component is None:
             await self._state_manager.restore_state(light, prestate)
         else:
@@ -715,14 +908,17 @@ class Conductor(OverlapRules):
                 if effect.restore_on_complete:
                     # A whole-light Mirror appears once for each ring, and is
                     # restored once.
-                    to_restore: dict[
-                        ParticipantKey, tuple[Light, ComponentName | None, PreState]
-                    ] = {}
+                    to_restore: dict[ParticipantKey, _Restore] = {}
                     for light, component in members:
                         key = participant_key(light, component)
                         running = self._running.get(key)
                         if running:
-                            to_restore[key] = (light, component, running.prestate)
+                            to_restore[key] = (
+                                light,
+                                component,
+                                running.prestate,
+                                running.restore_brightness,
+                            )
 
                     # Restore all participants in parallel
                     if to_restore:
@@ -926,6 +1122,61 @@ class Conductor(OverlapRules):
     def __repr__(self) -> str:
         """String representation of Conductor."""
         return f"Conductor(running_effects={len(self._running)})"
+
+
+def _levels_by_key(
+    effect: LIFXEffect,
+    participants: Sequence[Participant],
+    brightness: float | Sequence[float] | None,
+) -> dict[ParticipantKey, float]:
+    """Check the levels a caller asked for and match them to participants.
+
+    Done before any participant is left out as incompatible, so each level
+    goes to the participant it was given for.
+
+    Returns:
+        The level of each participant, or nothing if none were asked for
+
+    Raises:
+        ValueError: If a level is out of range, there is not one for each
+            participant, or the effect draws no frames
+    """
+    if brightness is None:
+        return {}
+    if not isinstance(effect, FrameEffect):
+        raise ValueError(
+            f"{type(effect).__name__} draws no frames, so it takes no brightness"
+        )
+    if isinstance(brightness, Sequence):
+        levels = list(brightness)
+        if len(levels) != len(participants):
+            raise ValueError(
+                f"brightness must be one level, or one for each of the "
+                f"{len(participants)} participants, got {len(levels)}"
+            )
+    else:
+        levels = [brightness] * len(participants)
+    for level in levels:
+        check_level(level)
+    return {key_of(p): float(level) for p, level in zip(participants, levels)}
+
+
+def _level_for(
+    key: ParticipantKey,
+    asked: Mapping[ParticipantKey, float],
+    inherited: Mapping[ParticipantKey, Inherited],
+) -> Level:
+    """The level a participant starts at: asked for, kept, or full."""
+    if key in asked:
+        return Level(asked[key])
+    return inherited[key].level if key in inherited else Level()
+
+
+def _owed(
+    key: ParticipantKey, inherited: Mapping[ParticipantKey, Inherited]
+) -> float | None:
+    """The brightness an earlier run already owes a participant's restore."""
+    return inherited[key].restore_brightness if key in inherited else None
 
 
 def _streams_to_serialized(effect: LIFXEffect, light: Light) -> bool:

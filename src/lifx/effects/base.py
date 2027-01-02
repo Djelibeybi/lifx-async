@@ -113,7 +113,7 @@ class LIFXEffect(ABC):
                 if not is_on:
                     if not isinstance(light, MatrixLight):
                         # Set the startup colour immediately, then power on
-                        startup_color = await self.from_poweroff_hsbk(light)
+                        startup_color = await self._startup_color(light)
                         await light.set_color(
                             light._clamp_color(startup_color), duration=0
                         )
@@ -135,6 +135,10 @@ class LIFXEffect(ABC):
 
         # Call subclass implementation
         await self.async_play()
+
+    async def _startup_color(self, light: Light) -> HSBK:
+        """The color written to a light before it powers on for the effect."""
+        return await self.from_poweroff_hsbk(light)
 
     @abstractmethod
     async def async_play(self) -> None:
@@ -263,6 +267,8 @@ class LIFXEffect(ABC):
             # Fetch current color from device
             current_color, _, _ = await light.get_color()
 
+            self._note_color_read(light, current_color)
+
             # Safety check: boost brightness if too low
             if current_color.brightness < min_brightness:
                 _LOGGER.debug(
@@ -300,6 +306,9 @@ class LIFXEffect(ABC):
                 }
             )
             return self._get_fallback_color(fallback_brightness)
+
+    def _note_color_read(self, _light: Light, _color: HSBK) -> None:
+        """Hook for the color a light reported, before any boost."""
 
     def _get_fallback_color(self, brightness: float = DEFAULT_BRIGHTNESS) -> HSBK:
         """Get fallback color when fetch fails.

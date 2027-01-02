@@ -27,12 +27,14 @@ from lifx.effects import EffectColorloop, EffectPulse
 from lifx.effects.base import LIFXEffect
 from lifx.effects.conductor import Conductor
 from lifx.effects.frame_effect import FrameContext, FrameEffect
-from lifx.effects.models import ParticipantKey, PreState
+from lifx.effects.models import ParticipantKey, PreState, participant_key
 from lifx.effects.overlap import inherit_components
 from lifx.exceptions import LifxTimeoutError
 from lifx.products import get_product
 from lifx.protocol import packets
+from lifx.theme import ThemeLibrary
 from tests.test_devices import test_component_transitions as transitions
+from tests.test_effects.conftest import EffectClock, SentFrames
 from tests.test_products.test_hidden_cell_support import darkened
 
 # Set64 colours start after the 36-byte header and the 10-byte payload prefix
@@ -1341,3 +1343,161 @@ class TestMirrorPowerOffFade:
             await asyncio.sleep(2.2)
             assert await mirror.get_power() == 0
             assert await front_brightness() == 0
+
+
+def _shown(frame: list[float], brightness: float) -> None:
+    assert frame == pytest.approx([brightness] * len(frame), abs=2e-5)
+
+
+@pytest.mark.emulator
+class TestLevelsOnComponents:
+    """A light component has its own level, and keeps one that moves onto it."""
+
+    @pytest.mark.parametrize("product", ["ceiling", "mirror"])
+    async def test_a_moved_effect_takes_its_level_and_fade_along(
+        self, request, product: str, effect_clock: EffectClock, sent_frames: SentFrames
+    ) -> None:
+        light = request.getfixturevalue(f"{product}_device")
+        first, second = (
+            (light.downlight, light.uplight)
+            if product == "ceiling"
+            else (light.front, light.back)
+        )
+        conductor = Conductor()
+        async with light, _stopping(light):
+            await light.set_power(True)
+            whole = _Solid(RED)
+            await conductor.start(whole, [light])
+            await conductor.set_brightness(light, 0.2, duration=4)
+            effect_clock.advance(2)
+
+            await conductor.start(_Solid(WHITE), [first])
+
+            assert conductor.brightness(light) is None
+            _shown(await sent_frames.next(light, second.name), 0.6)
+            # The one that took its share carries on from what it showed
+            _shown(await sent_frames.next(light, first.name), 0.6)
+            await conductor.set_brightness(first, 0.9)
+            effect_clock.advance(2)
+            _shown(await sent_frames.next(light, second.name), 0.2)
+            _shown(await sent_frames.next(light, first.name), 0.9)
+            # Each keeps its own record of what it shows
+            effect_clock.advance(1)
+            runs = conductor._running
+            assert [
+                runs[participant_key(light, part.name)].shown.at(effect_clock.now)
+                for part in (first, second)
+            ] == [0.9, 0.2]
+
+    async def test_a_moved_colorloop_fades_on_from_what_it_wrote(
+        self, ceiling_device, effect_clock: EffectClock
+    ) -> None:
+        """It writes again at once on the light component it moved onto."""
+        conductor = Conductor()
+        async with _prepared(ceiling_device) as ceiling:
+            await conductor.start(
+                EffectColorloop(period=60, change=60, brightness=0.8), [ceiling]
+            )
+            for _ in range(200):
+                if conductor.get_last_frame(ceiling):
+                    break
+                await asyncio.sleep(0.01)
+            effect_clock.advance(9.9)
+            await asyncio.sleep(0.1)
+            before = conductor.get_last_frame(ceiling)
+            assert before is not None
+
+            await conductor.start(_Solid(WHITE), [ceiling.uplight])
+            await conductor.stop([ceiling.uplight])
+            for _ in range(200):
+                moved = conductor.get_last_frame(ceiling.downlight)
+                if moved:
+                    break
+                await asyncio.sleep(0.01)
+
+            assert moved is not None
+            assert moved[0].brightness == pytest.approx(before[0].brightness, abs=0.01)
+            assert moved[0].hue == pytest.approx(before[0].hue, abs=1)
+            await conductor.stop([ceiling.downlight])
+
+    async def test_components_restore_at_their_own_levels(self, ceiling_device) -> None:
+        """Stored colors follow, so turning one back on shows the same."""
+        conductor = Conductor()
+        async with _prepared(ceiling_device) as ceiling:
+            await conductor.start(_Solid(RED), [ceiling.uplight, ceiling.downlight])
+            await conductor.set_brightness(ceiling.uplight, 0.1)
+
+            await conductor.stop([ceiling.uplight, ceiling.downlight])
+
+            await _shows(ceiling, DIM_BLUE.with_brightness(0.1), GREEN)
+            assert ceiling.state.stored_uplight_color == DIM_BLUE.with_brightness(0.1)
+            assert ceiling.state.stored_downlight_colors == [GREEN] * DOWNLIGHT
+
+    async def test_a_whole_light_effect_restores_each_components_own_level(
+        self, ceiling_device, effect_clock: EffectClock, sent_frames: SentFrames
+    ) -> None:
+        conductor = Conductor()
+        async with _prepared(ceiling_device) as ceiling:
+            await conductor.start(_Solid(RED), [ceiling.uplight, ceiling.downlight])
+            await conductor.set_brightness(ceiling.uplight, 0.6)
+            await conductor.set_brightness(ceiling.downlight, 0.2)
+
+            await Conductor().start(whole := _Solid(WHITE), [ceiling])
+
+            # Each light component had its own level, so the light has neither
+            _shown(await sent_frames.next(ceiling), 1.0)
+            assert whole.conductor is not None
+            await whole.conductor.stop([ceiling])
+            await _shows(
+                ceiling, DIM_BLUE.with_brightness(0.6), GREEN.with_brightness(0.2)
+            )
+
+    async def test_a_component_leaving_a_whole_light_effect_gets_its_level(
+        self, ceiling_device, effect_clock: EffectClock, sent_frames: SentFrames
+    ) -> None:
+        conductor = Conductor()
+        async with _prepared(ceiling_device) as ceiling:
+            await conductor.start(_Solid(RED), [ceiling])
+            await conductor.set_brightness(ceiling, 0.5)
+
+            await ceiling.downlight.stop_effect()
+
+            _shown(await sent_frames.next(ceiling, "uplight"), 0.5)
+            await conductor.stop([ceiling.uplight])
+            await _shows(
+                ceiling, DIM_BLUE.with_brightness(0.5), GREEN.with_brightness(0.5)
+            )
+
+    async def test_a_dark_component_stays_dark_with_its_stored_color(
+        self, ceiling_device
+    ) -> None:
+        conductor = Conductor()
+        async with _prepared(ceiling_device) as ceiling:
+            await ceiling.turn_uplight_off()
+            await asyncio.sleep(0.6)
+            await conductor.start(_Solid(RED), [ceiling])
+            await conductor.set_brightness(ceiling, 0.5)
+
+            await conductor.stop([ceiling])
+
+            assert ceiling.uplight_is_on is False
+            await ceiling.turn_uplight_on()
+            assert await ceiling.get_uplight_color() == DIM_BLUE
+
+    async def test_a_mood_starts_from_the_level_last_set(
+        self, emulator_devices
+    ) -> None:
+        """A mood takes the light out of its run, and owes what the run owed."""
+        light = emulator_devices.devices[0]
+        conductor = Conductor()
+        async with light:
+            await light.set_power(True)
+            await light.set_color(GREEN)
+            await conductor.start(_Solid(RED), [light])
+            await conductor.set_brightness(light, 0.25)
+
+            await light.animate_mood(ThemeLibrary.get("arctic"))
+            await light.stop_effect()
+
+            color, _, _ = await light.get_color()
+            assert color == GREEN.with_brightness(0.25)

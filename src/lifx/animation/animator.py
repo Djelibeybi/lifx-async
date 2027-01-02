@@ -289,13 +289,15 @@ class AnimatorWriter:
         on slots no writer in ``own`` draws on count.
 
         Args:
-            own: Writers that belong to the same effect as this one
+            own: Writers that belong to the same effect as this one, on
+                this light or any other
 
         Returns:
             The time left of the soonest such fade, or None if none runs
         """
         animator = self._animator
-        mine = {animator._slot_writers[w].component for w in own if w._slot}
+        # An effect may also draw on other lights, whose tiles are not this one.
+        mine = {w.component for w in own if self.shares_tile_with(w)}
         now = time.monotonic()
         left = [
             fade.remaining(now)
@@ -304,6 +306,15 @@ class AnimatorWriter:
         ]
         running = [seconds for seconds in left if seconds > 0]
         return min(running) if running else None
+
+    @property
+    def tiles_sent(self) -> int:
+        """A count that goes up with every frame sent through the Animator.
+
+        A writer that only stages its slot can tell from it that another
+        writer's frame has carried the slot to the light.
+        """
+        return self._animator._frames_sent
 
     @property
     def hold_remaining(self) -> float:
@@ -444,6 +455,8 @@ class Animator:
         self._last_frame_at: float | None = None
         # Tile writes in progress, which hold frames back
         self._tile_writes = 0
+        # Frames sent so far, leaving out any the ack gate dropped
+        self._frames_sent = 0
         self._geometry: _Geometry | None = None
         self._device: Light | None = None
         # Light component slots: the open writers, each slot's latest frame,
@@ -1203,6 +1216,7 @@ class Animator:
             # Read after each packet: building and sending a frame takes time.
             self._last_frame_at = time.monotonic()
 
+        self._frames_sent += 1
         end_time = time.perf_counter()
 
         return AnimatorStats(

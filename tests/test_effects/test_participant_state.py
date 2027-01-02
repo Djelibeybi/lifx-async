@@ -73,7 +73,13 @@ def _writer(
     writer.canvas_width = pixel_count
     writer.canvas_height = 1
     writer.wraps = ring is not None
-    writer.send_frame.side_effect = frames.append
+    writer.draws_slot = ring is not None
+
+    def send(frame: list[tuple[int, int, int, int]]) -> AnimatorStats:
+        frames.append(frame)
+        return AnimatorStats(packets_sent=1, total_time_ms=0.0)
+
+    writer.send_frame.side_effect = send
     return writer
 
 
@@ -118,13 +124,14 @@ async def _frames_of_a(
     record = last.send_frame.side_effect
     tick = 0
 
-    def end_frame(frame: list[tuple[int, int, int, int]]) -> None:
+    def end_frame(frame: list[tuple[int, int, int, int]]) -> AnimatorStats:
         nonlocal tick
-        record(frame)
+        stats = record(frame)
         tick += 1
         clock.now += 1.0 / effect.fps
         if tick >= _TICKS:
             effect.stop()
+        return stats
 
     last.send_frame.side_effect = end_frame
 
@@ -227,9 +234,9 @@ async def _ring_run(
     record = last.send_frame.side_effect
     tick = 0
 
-    def end_frame(frame: list[tuple[int, int, int, int]]) -> None:
+    def end_frame(frame: list[tuple[int, int, int, int]]) -> AnimatorStats:
         nonlocal tick
-        record(frame)
+        stats = record(frame)
         tick += 1
         clock.now += 1.0 / effect.fps
         if tick == move_at:
@@ -240,6 +247,7 @@ async def _ring_run(
             effect._rename_participant(_SERIAL_A, (_SERIAL_A, "front"))
         if tick >= _TICKS:
             effect.stop()
+        return stats
 
     last.send_frame.side_effect = end_frame
 
@@ -377,19 +385,21 @@ async def test_a_participant_that_rejoins_starts_a_fresh_simulation(
     tick = 0
     rejoined_at = 0.0
 
-    def end_frame(frame: list[tuple[int, int, int, int]]) -> None:
+    def end_frame(frame: list[tuple[int, int, int, int]]) -> AnimatorStats:
         nonlocal tick, rejoined_at
+        stats = AnimatorStats(packets_sent=1, total_time_ms=0.0)
         b_frames.append(frame)
         tick += 1
         clock.now += 1.0 / effect.fps
         if tick == len(schedule):
             effect.stop()
-            return
+            return stats
         writers = schedule[tick]
         if c in writers:
             rejoined_at = clock.now - 1000.0
         effect._animators = list(writers)  # type: ignore[assignment]
         effect.participants = [lights[w] for w in writers]  # type: ignore[misc]
+        return stats
 
     b.send_frame.side_effect = end_frame
     effect._animators = list(schedule[0])  # type: ignore[assignment]

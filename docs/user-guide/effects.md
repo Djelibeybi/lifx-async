@@ -276,6 +276,10 @@ The effects framework automatically:
 
 This happens completely automatically - you don't need to manage state yourself.
 
+If you changed a light's brightness with `conductor.set_brightness()` while its effect ran, its
+colors come back at that brightness. See
+[Brightness While an Effect Runs](#brightness-while-an-effect-runs).
+
 ### Lights on Thread
 
 A software effect that draws frames, such as Rainbow or Flicker, streams them to every light it
@@ -466,9 +470,67 @@ await conductor.remove_lights([light2])
 await conductor.remove_lights([light1], restore_state=False)
 ```
 
+### Brightness While an Effect Runs
+
+Every light in a run has its own **level**: what counts as full brightness for it. The light shows
+the brightness the effect draws multiplied by its level, so zones and pixels keep their brightness
+relative to each other. A level is more than 0 and at most 1, and starts at 1.0.
+
+```python
+effect = EffectAurora()
+
+# One level for every light, or one for each in the same order
+await conductor.start(effect, [light1, light2], brightness=[0.4, 0.9])
+await conductor.add_lights(effect, [light3], brightness=0.5)
+
+# Change one light. The effect carries on, and so do the other lights
+await conductor.set_brightness(light1, 0.3)
+
+# Fade to a level over 5 seconds
+await conductor.set_brightness(light1, 0.8, duration=5)
+
+# The level now, part-way through a fade too
+print(conductor.brightness(light1))
+```
+
+`set_brightness()` returns as soon as the change is set up, without waiting for a fade. Changing the
+level during a fade starts from the level the light has reached, so it does not jump.
+
+**What is restored.** A starting level (`brightness=`) alone does not change what comes back when
+the effect ends. After `set_brightness()`, the original colors come back with the brightest zone or
+pixel at the last level you set and the rest in proportion, as if you had set the light's brightness
+yourself. If a fade is still running, they come back at the level it was heading for. A light that
+was dark before the effect comes back as it was. Because this changes the light's brightness, it no
+longer counts as showing its current theme or mood.
+
+**Replacing an effect.** A new effect on the same light keeps its level, any fade part-way through,
+and the brightness to restore. Pass `brightness=` to start the new effect at another level.
+
+**Light components.** A Ceiling's uplight and downlight and a Mirror's front and back each have
+their own level when they run effects of their own:
+
+```python
+await conductor.start(EffectRainbow(), [mirror.front, mirror.back], brightness=[0.8, 0.2])
+await conductor.set_brightness(mirror.back, 0.5)
+```
+
+A whole-light effect has one level for the whole light, so you cannot dim one component while it
+draws on both. If that effect moves onto one component, its level goes with it. A whole-light effect
+that replaces component effects starts at 1.0 unless you pass `brightness=`, and each component
+still gets its own colors back at the level you last set on it.
+
+**EffectColorloop** writes each light once per step rather than streaming frames. It makes an extra
+write when a level changes or a fade ends part-way through a step, and otherwise follows a fade one
+step at a time.
+
+Only effects that draw frames have levels. `EffectPulse` and firmware effects do not:
+`conductor.brightness()` returns `None`, `set_brightness()` raises `RuntimeError`, and passing
+`brightness=` when you start one raises `ValueError`.
+
 ### Monitoring Frame Data
 
-For frame-based effects, you can read the most recent HSBK values sent to a device:
+For frame-based effects, you can read the most recent HSBK values sent to a device. They include the
+light's level:
 
 ```python
 colors = conductor.get_last_frame(light)

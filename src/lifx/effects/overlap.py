@@ -14,6 +14,7 @@ import logging
 import weakref
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
 from lifx.devices.component.effect_support import (
@@ -33,6 +34,7 @@ from lifx.effects.frame_effect import (
     rename_participant,
     replace_writer,
 )
+from lifx.effects.level import Level, ShownLevel
 from lifx.effects.models import (
     ParticipantKey,
     PreState,
@@ -40,6 +42,7 @@ from lifx.effects.models import (
     participant_key,
 )
 from lifx.effects.participants import Member, drawn_members, key_of, resolve
+from lifx.effects.state_manager import prestate_at
 
 if TYPE_CHECKING:
     from lifx.color import HSBK
@@ -55,6 +58,34 @@ _LOGGER = logging.getLogger(__name__)
 TakenComponents = dict[
     ParticipantKey, tuple["ComponentMatrixLight", dict["ComponentName", PreState]]
 ]
+
+
+@dataclass
+class Inherited:
+    """What a participant brings from the run a new effect replaces.
+
+    Attributes:
+        prestate: The original prior state, from before any effect
+        level: The participant's level, with any fade it is part-way through
+        restore_brightness: The level last set, which the restore owes
+        shown: The level the light itself shows, which the old run keeps up
+            to date until the participant leaves it
+    """
+
+    prestate: PreState
+    level: Level
+    restore_brightness: float | None
+    shown: ShownLevel
+
+    @classmethod
+    def from_run(cls, running: RunningEffect) -> Inherited:
+        """Take over from a run, which may carry on elsewhere by itself."""
+        return cls(
+            prestate=running.prestate,
+            level=running.level.copy(),
+            restore_brightness=running.restore_brightness,
+            shown=running.shown,
+        )
 
 
 def inherit_components(
@@ -146,14 +177,18 @@ class OverlapRules:
         raise NotImplementedError
 
     async def _restore(
-        self, light: Light, component: ComponentName | None, prestate: PreState
+        self,
+        light: Light,
+        component: ComponentName | None,
+        prestate: PreState,
+        brightness: float | None = None,
     ) -> None:
         """Restore a whole light, or one light component; see Conductor."""
         raise NotImplementedError
 
     async def _take_over(
         self, effect: LIFXEffect | None, participants: Sequence[Participant]
-    ) -> tuple[dict[ParticipantKey, PreState], TakenComponents]:
+    ) -> tuple[dict[ParticipantKey, Inherited], TakenComponents]:
         """Stop the software effect each light already runs, on any Conductor.
 
         The light leaves its old run with no restore, so it never flashes back
@@ -170,6 +205,12 @@ class OverlapRules:
         whole-light effect, which moves onto the other light component, and
         inherits the whole light's original prior state.
 
+        A participant keeps its level, part-way through any fade, and the
+        brightness its restore owes. A light component taking its share of a
+        whole-light effect starts from the whole light's. A whole light
+        taking over its light components has no level to keep, as each of
+        them had its own.
+
         Args:
             effect: The effect about to start on the participants, or None
                 to take them out of every run
@@ -177,11 +218,11 @@ class OverlapRules:
                 start on
 
         Returns:
-            The inherited prior state of each participant that has one, and
+            What each participant that left a run inherits from it, and
             for each whole light that took over light component effects, the
             light and each light component's original prior state
         """
-        inherited: dict[ParticipantKey, PreState] = {}
+        inherited: dict[ParticipantKey, Inherited] = {}
         components: TakenComponents = {}
         loop = asyncio.get_running_loop()
         for participant in participants:
@@ -207,7 +248,7 @@ class OverlapRules:
                 running = conductor._running.get(key)
                 if running is None or running.effect is effect:
                     continue
-                inherited[key] = running.prestate
+                inherited[key] = Inherited.from_run(running)
                 _LOGGER.debug(
                     {
                         "class": self.__class__.__name__,
@@ -248,10 +289,13 @@ class OverlapRules:
             light: The light it is about to start on
 
         Returns:
-            Each light component's original prior state, by name
+            Each light component's original prior state, by name, with its own
+            colors at the brightness its restore owes
         """
         parts: dict[ComponentName, PreState] = {
-            key[1]: running.prestate
+            key[1]: prestate_at(
+                light, key[1], running.prestate, running.restore_brightness
+            )
             for key, running in self._running.items()
             if isinstance(key, tuple)
             and key[0] == light.serial
@@ -265,7 +309,7 @@ class OverlapRules:
 
     async def _take_share(
         self, light: ComponentMatrixLight, component: ComponentName
-    ) -> PreState | None:
+    ) -> Inherited | None:
         """Take one light component's share of a whole-light effect here.
 
         A whole-light effect that draws frames moves onto the other light
@@ -277,15 +321,18 @@ class OverlapRules:
             component: The light component an effect is about to start on
 
         Returns:
-            The whole light's original prior state, or None if no whole-light
-            effect runs on the light here
+            What the light component inherits from the whole light, or None
+            if no whole-light effect runs on the light here
         """
         running = self._running.get(light.serial)
         if running is None:
             return None
         if await self._move_whole_light(light, component) is None:
             await self._remove([(light, None)], restore_state=False)
-        return running.prestate
+        share = Inherited.from_run(running)
+        # The whole light's run may carry on, on the other light component.
+        share.shown = share.shown.copy()
+        return share
 
     @classmethod
     @asynccontextmanager
@@ -370,7 +417,7 @@ class OverlapRules:
                         ),
                     )
             # The writers drew as the whole light and now draw as the other
-            # light component; their simulation carries on there, so a
+            # light component; their simulation and level carry on there, so a
             # Mirror's remaining ring keeps the frames and index both rings
             # shared.
             rename_participant(effect, light.serial, participant_key(light, other))
@@ -447,7 +494,9 @@ class OverlapRules:
                     cast("ComponentMatrixLight", light), component
                 )
                 if moved is not None and restore_state:
-                    await conductor._restore(light, component, moved.prestate)
+                    await conductor._restore(
+                        light, component, moved.prestate, moved.restore_brightness
+                    )
             found: list[Member] = [
                 (light, key[1] if isinstance(key, tuple) else None)
                 for key in conductor._running
