@@ -104,7 +104,7 @@ jobs:
         permission-contents: write
         permission-pull-requests: write
     - name: Open or update the registry PR
-      uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
+      uses: peter-evans/create-pull-request@ed93a59139395e0bda6bede05b747788823fdab4 # v8
       with:
         token: ${{ steps.app.outputs.token }}
         branch: automation/update-products
