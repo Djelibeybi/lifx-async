@@ -1230,6 +1230,26 @@ class TestColorloopLevelOnAWholeLight:
             (140, 0.4, 0.5),
         ]
 
+    async def test_a_late_answer_does_not_lengthen_a_transition(self) -> None:
+        """The color was due before the light confirmed, so it is written at once."""
+        steps = _Steps(_loop(transition=0.5), Level())
+        await steps.play(0, 0.25)
+        arrived = asyncio.Event()
+
+        async def slow(_color: HSBK, duration: float) -> None:
+            await arrived.wait()
+
+        steps.light.set_color.side_effect = slow
+        steps.level.change(0.5, 0.0, now=0.25)
+        await steps.play(0.25, 0.6)
+        assert steps.writes[1:] == [(126, 0.4, 0.0)]
+
+        arrived.set()
+        await asyncio.sleep(0)
+        await steps.play(0.6, 1.5)
+
+        assert steps.writes[2:] == [(130, 0.4, 0.0), (140, 0.4, 0.5)]
+
     async def test_a_fade_goes_on_while_a_settled_color_is_held(self) -> None:
         steps = _Steps(_loop(transition=0.25), Level())
 

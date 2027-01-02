@@ -483,6 +483,11 @@ class EffectColorloop(FrameEffect):
             if schedule.resumes and step == schedule.step:
                 if color_to > now:
                     duration = min(duration, color_to - now)
+                elif not slot:
+                    # The light confirmed its level too late to reach the color
+                    # on time. A tile never waits, and this would cut short
+                    # another slot's fade.
+                    duration = 0.0
             elif ends_at == step_ends_at:
                 duration = self.transition
             else:
